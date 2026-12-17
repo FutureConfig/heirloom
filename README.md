@@ -1,5 +1,8 @@
 # Camera Roll
 
+> **The current version is the native C++ rewrite in [`native/`](native/README.md).** It also
+> reads Macs on the network. This folder holds the original WPF / .NET 10 build.
+
 A small native Windows (WPF, .NET 10) browser for the photos on an iPhone.
 
 Windows exposes a plugged-in iPhone as a portable device (WPD/MTP), with folders like

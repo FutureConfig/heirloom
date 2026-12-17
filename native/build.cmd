@@ -1,0 +1,49 @@
+@echo off
+rem Builds native\build\CameraRoll.exe: one portable exe, static CRT, nothing to install.
+rem Needs the MSVC C++ build tools (VS 2022 or later, or Build Tools) and a Windows SDK.
+rem   build.cmd          the app
+rem   build.cmd probe    also the crprobe.exe diagnostic
+rem   build.cmd dev      the app as CameraRoll-dev.exe (leaves a running CameraRoll.exe alone)
+setlocal
+cd /d "%~dp0"
+
+if defined VSCMD_VER goto :build
+set "VCVARS="
+set "VSINST=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer"
+if not exist "%VSINST%\vswhere.exe" goto :novswhere
+pushd "%VSINST%"
+for /f "usebackq delims=" %%i in (`.\vswhere.exe -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2^>nul`) do set "VCVARS=%%i\VC\Auxiliary\Build\vcvars64.bat"
+popd
+:novswhere
+if not defined VCVARS set "VCVARS=%ProgramFiles(x86)%\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+if not exist "%VCVARS%" goto :notools
+call "%VCVARS%" >nul 2>&1 || exit /b 1
+goto :build
+
+:notools
+echo Could not find vcvars64.bat - install the MSVC C++ build tools.
+exit /b 1
+
+:build
+if not exist build mkdir build
+if not exist build\obj mkdir build\obj
+set CFLAGS=/nologo /std:c++20 /utf-8 /EHsc /O2 /MT /W3 /MP /DUNICODE /D_UNICODE /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /Fobuild\obj\ /Fdbuild\obj\
+set CORE=src\util.cpp src\meta.cpp src\image.cpp src\source.cpp src\library.cpp src\mac.cpp src\exporter.cpp
+set LIBS=ole32.lib oleaut32.lib uuid.lib propsys.lib PortableDeviceGuids.lib windowscodecs.lib shlwapi.lib shell32.lib ^
+  bcrypt.lib user32.lib gdi32.lib advapi32.lib dnsapi.lib ws2_32.lib comdlg32.lib
+
+if "%1"=="probe" (
+  echo == crprobe
+  cl %CFLAGS% tools\probe.cpp %CORE% /Fe:build\crprobe.exe /link /SUBSYSTEM:CONSOLE %LIBS% || exit /b 1
+)
+
+set OUT=build\CameraRoll.exe
+if "%1"=="dev" set OUT=build\CameraRoll-dev.exe
+if not exist src\app.cpp exit /b 0
+
+echo == app
+rc /nologo /fo build\obj\app.res src\app.rc || exit /b 1
+cl %CFLAGS% src\app.cpp src\ui.cpp src\video.cpp %CORE% build\obj\app.res /Fe:%OUT% ^
+  /link /SUBSYSTEM:WINDOWS /MANIFEST:NO %LIBS% d3d11.lib dxgi.lib d2d1.lib dwrite.lib dwmapi.lib dcomp.lib dxguid.lib ^
+  mfplat.lib mf.lib mfuuid.lib || exit /b 1
+echo == done: %OUT%
