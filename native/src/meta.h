@@ -26,6 +26,12 @@ struct Meta {
   std::string title;
   std::vector<std::string> albums, people;
   bool favorite = false;
+  // From the Photos database (an iPhone's or a Mac's):
+  std::string place;        // "Navy Pier, Chicago, Illinois"
+  uint32_t apple = 0;       // AppleFlag bits (photos.h)
+  std::string words;        // what Photos' search knows: labels, text in the photo, places, ...
+  std::string labels;       // what Photos sees in it: "Beach, Dog, Sunset"
+  std::string importedBy;   // the app that saved it ("Messages")
 };
 
 struct Tag {

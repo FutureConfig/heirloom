@@ -121,7 +121,7 @@ std::string hash16(std::string_view s);
 uint64_t fnv64(std::string_view s);
 
 // ---- files ------------------------------------------------------------------------------
-std::wstring appDir();  // %LOCALAPPDATA%\CameraRoll, created
+std::wstring appDir();  // %LOCALAPPDATA%\Heirloom, created (moved from the old CameraRoll folder)
 bool readFile(const std::wstring& path, std::string& out);
 bool readFile(const std::wstring& path, Bytes& out);
 /** Writes via a .tmp file and a rename, so readers never see half a file. */

@@ -1,6 +1,8 @@
 #include "mac.h"
+#include "photos.h"
 
 #include <wincrypt.h>
+#include <bcrypt.h>
 #include <windns.h>
 
 #include <cmath>
@@ -238,7 +240,7 @@ class Ssh {
 // What runs on the Mac for the life of a session. POSIX sh, so it works whatever the login shell.
 static const char* kServer = R"SH(
 export LC_ALL=en_US.UTF-8
-T=$(mktemp -d /tmp/cameraroll.XXXXXX) || exit 1
+T=$(mktemp -d /tmp/heirloom.XXXXXX) || exit 1
 trap 'rm -rf "$T"' EXIT
 printf 'CAMERAROLL 1\n'
 while IFS= read -r line; do
@@ -247,6 +249,12 @@ while IFS= read -r line; do
     get)
       if [ -f "$arg" ] && [ -r "$arg" ]; then
         s=$(stat -f %z "$arg"); printf 'OK %s\n' "$s"; cat -- "$arg"
+      else printf 'ERR %s\n' "not readable"; fi ;;
+    part)
+      off=${arg%% *}; rest=${arg#* }; cnt=${rest%% *}; f=${rest#* }
+      if [ -f "$f" ] && [ -r "$f" ]; then
+        dd if="$f" of="$T/part" bs=1048576 skip="$off" count="$cnt" 2>/dev/null
+        printf 'OK %s\n' "$(stat -f %z "$T/part")"; cat "$T/part"; rm -f "$T/part"
       else printf 'ERR %s\n' "not readable"; fi ;;
     sh)
       printf '%s' "$arg" | base64 --decode > "$T/c.sh"
@@ -346,6 +354,21 @@ class Session {
     bool ok = ssh_->readExact(n, [&](const char* p, size_t k) {
       if (keep) keep = sink(p, k);
       return true;  // always drain, so the session stays in step
+    });
+    return ok && keep;
+  }
+  /** `count` MiB of a file from MiB `first`; fewer at the end of the file. */
+  bool part(const std::string& path, int64_t first, int64_t count, const std::function<bool(const char*, size_t)>& sink) {
+    if (!ssh_ || path.find('\n') != std::string::npos ||
+        !ssh_->write("part " + std::to_string(first) + " " + std::to_string(count) + " " + path + "\n"))
+      return false;
+    std::string line;
+    if (!ssh_->readLine(line) || !startsWith(line, "OK ")) return false;
+    unsigned long long n = _strtoui64(line.c_str() + 3, nullptr, 10);
+    bool keep = true;
+    bool ok = ssh_->readExact(n, [&](const char* p, size_t k) {
+      if (keep) keep = sink(p, k);
+      return true;
     });
     return ok && keep;
   }
@@ -622,7 +645,7 @@ bool installKey(const MacHost& h, const std::wstring& password, std::string& err
   // Hand the password to ssh through our own exe as SSH_ASKPASS, over a one-shot pipe, so it
   // never appears on a command line or in the environment.
   wchar_t pipeName[96];
-  swprintf_s(pipeName, L"\\\\.\\pipe\\cameraroll-askpass-%lu-%llu", GetCurrentProcessId(),
+  swprintf_s(pipeName, L"\\\\.\\pipe\\heirloom-askpass-%lu-%llu", GetCurrentProcessId(),
              static_cast<unsigned long long>(GetTickCount64()));
   HANDLE pipe = CreateNamedPipeW(pipeName, PIPE_ACCESS_OUTBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
                                  PIPE_TYPE_BYTE | PIPE_REJECT_REMOTE_CLIENTS, 4, 4096, 4096, 0, nullptr);
@@ -716,34 +739,6 @@ bool askpassMain() {
 // ---- the Photos library -----------------------------------------------------------------------
 namespace {
 
-// Core Data time: seconds since 2001-01-01 00:00 UTC.
-Wall wallFromCoreData(double t, bool haveTz, double tzOffset) {
-  if (t == 0) return 0;
-  double unix = t + 978307200.0;
-  if (haveTz) return static_cast<Wall>(std::floor(unix + tzOffset));  // the zone the photo was taken in
-  ULARGE_INTEGER u;
-  u.QuadPart = static_cast<ULONGLONG>((unix + 11644473600.0) * 10000000.0);
-  FILETIME ft{u.LowPart, u.HighPart};
-  return wallFromFileTime(ft);
-}
-
-struct Schema {
-  std::unordered_map<std::string, std::vector<std::string>> cols;  // TABLE -> columns
-  bool has(const std::string& t) const { return cols.count(t) > 0; }
-  bool has(const std::string& t, const std::string& c) const {
-    auto it = cols.find(t);
-    return it != cols.end() && std::find(it->second.begin(), it->second.end(), c) != it->second.end();
-  }
-  /** The first column of `t` that starts with Z_ and ends with `suffix` ("ASSETS"). */
-  std::string colEnding(const std::string& t, const std::string& suffix) const {
-    auto it = cols.find(t);
-    if (it == cols.end()) return {};
-    for (auto& c : it->second)
-      if (startsWith(c, "Z_") && endsWith(c, suffix)) return c;
-    return {};
-  }
-};
-
 class MacSource : public Source {
  public:
   explicit MacSource(MacHost h) : host_(std::move(h)) {
@@ -785,6 +780,14 @@ class MacSource : public Source {
       return false;
     }
     return true;
+  }
+  std::shared_ptr<const PhotosModel> photos() override {
+    std::lock_guard<std::mutex> lk(statusMu_);
+    return model_;
+  }
+  std::string status() override {
+    std::lock_guard<std::mutex> lk(statusMu_);
+    return status_;
   }
   bool alive() override {
     std::lock_guard<std::mutex> lk(poolMu_);
@@ -834,29 +837,149 @@ class MacSource : public Source {
     return false;
   }
 
-  bool query(Session& s, const std::string& sql, Json& out, std::string& err) {
-    std::string script = "sqlite3 -readonly -json \"$DB\" " + shq(sql) + "\n";
-    std::string text, e;
-    int rc = 0;
-    if (!s.run("DB=" + shq(db_) + "\n" + script, text, &e, &rc)) { err = "The Mac stopped answering."; return false; }
-    if (rc != 0) { err = e.empty() ? "sqlite3 failed" : e; return false; }
-    text = trim(text);
-    if (text.empty()) { out = Json{}; out.type = Json::Arr; return true; }
-    bool ok = false;
-    out = parseJson(text, &ok);
-    if (!ok) { err = "Could not read sqlite3's output."; return false; }
-    return true;
+  void setStatus(std::string st) {
+    std::lock_guard<std::mutex> lk(statusMu_);
+    status_ = std::move(st);
   }
+  /** Copies a consistent snapshot of a database on the Mac to `dest`, unless the stamp says it has not changed. */
+  bool fetchDb(Session& s, const std::string& macPath, const std::wstring& dest, const std::string& what, const std::atomic<bool>& cancel,
+               std::string& error);
 
   MacHost host_;
-  std::string lib_, db_;
+  std::string lib_;
+  std::mutex statusMu_;
+  std::string status_;
+  std::shared_ptr<const PhotosModel> model_;
   std::mutex poolMu_;
   std::vector<std::unique_ptr<Slot>> pool_;
   size_t next_ = 0;
 };
 
+namespace {
+constexpr int64_t kChunk = 1 << 20;
+
+/** MD5 of each MiB of a local file, as hex, one per MiB. */
+std::vector<std::string> chunkHashes(const std::wstring& path) {
+  std::vector<std::string> out;
+  HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return out;
+  BCRYPT_ALG_HANDLE alg = nullptr;
+  if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_MD5_ALGORITHM, nullptr, 0) != 0) { CloseHandle(h); return out; }
+  std::vector<char> buf(static_cast<size_t>(kChunk));
+  for (;;) {
+    DWORD got = 0, total = 0;
+    while (total < buf.size() && ReadFile(h, buf.data() + total, static_cast<DWORD>(buf.size() - total), &got, nullptr) && got) total += got;
+    if (!total) break;
+    UCHAR d[16];
+    BCryptHash(alg, nullptr, 0, reinterpret_cast<PUCHAR>(buf.data()), total, d, 16);
+    std::string hex;
+    for (UCHAR c : d) hex += fmt("%02x", c);
+    out.push_back(hex);
+    if (total < buf.size()) break;
+  }
+  BCryptCloseAlgorithmProvider(alg, 0);
+  CloseHandle(h);
+  return out;
+}
+}  // namespace
+
+bool MacSource::fetchDb(Session& s, const std::string& macPath, const std::wstring& dest, const std::string& what,
+                        const std::atomic<bool>& cancel, std::string& error) {
+  std::wstring stampPath = dest + L".stamp";
+  std::string saved, e;
+  readFile(stampPath, saved);
+  saved = trim(saved);
+  if (saved.find(' ') != std::string::npos) saved.clear();  // the old format also stamped the log
+  auto stampOf = [&](std::string& st) {
+    std::string out;
+    if (!s.run("D=" + shq(macPath) + "\n[ -f \"$D\" ] || exit 3\nstat -f '%z:%Fm' \"$D\"\n", out, &e)) return false;
+    st = trim(out);
+    return !st.empty();
+  };
+  // The main file changes only when Photos checkpoints; the write-ahead log beside it holds the rest,
+  // and is small, so it is fetched every time. Both read as they are, then checked: if the main file
+  // moved meanwhile, again.
+  for (int attempt = 0; attempt < 3 && !cancel; attempt++) {
+    std::string before, after;
+    if (!stampOf(before)) return false;
+    bool have = fileSize(dest) > 0;
+    if (before != saved || !have) {
+      int64_t size = _strtoi64(before.c_str(), nullptr, 10);
+      int64_t chunks = (size + kChunk - 1) / kChunk;
+      // Which MiB differ from the copy here (all of them when there is none).
+      std::vector<int64_t> need;
+      std::vector<std::string> local = have ? chunkHashes(dest) : std::vector<std::string>();
+      std::vector<std::string> remote;
+      if (!local.empty()) {
+        std::string out;
+        if (s.run("perl -MDigest::MD5=md5_hex -e 'open F,q(<),$ARGV[0] or exit 1; binmode F; "
+                  "while(read(F,$b,1048576)){print md5_hex($b),qq(\\n)}' " + shq(macPath) + "\n",
+                  out, &e))
+          remote = split(trim(out), '\n');
+      }
+      for (int64_t c = 0; c < chunks; c++)
+        if (remote.size() != static_cast<size_t>(chunks) || c >= static_cast<int64_t>(local.size()) || local[c] != remote[c]) need.push_back(c);
+      HANDLE h = CreateFileW(dest.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+      if (h == INVALID_HANDLE_VALUE) { error = "Could not write the copy of " + what + "."; return false; }
+      int64_t done = 0, todo = static_cast<int64_t>(need.size()) * kChunk;
+      double last = 0;
+      bool ok = true;
+      for (size_t i = 0; i < need.size() && ok;) {
+        size_t j = i + 1;
+        while (j < need.size() && need[j] == need[j - 1] + 1 && j - i < 64) j++;  // runs of up to 64 MiB
+        LARGE_INTEGER at;
+        at.QuadPart = need[i] * kChunk;
+        SetFilePointerEx(h, at, nullptr, FILE_BEGIN);
+        ok = s.part(macPath, need[i], static_cast<int64_t>(j - i), [&](const char* p, size_t n) {
+          DWORD put = 0;
+          if (!WriteFile(h, p, static_cast<DWORD>(n), &put, nullptr) || put != n) return false;
+          done += static_cast<int64_t>(n);
+          if (nowSec() - last > 0.25) {
+            last = nowSec();
+            setStatus(fmt("%s %s from the Mac\xE2\x80\xA6 %d%%", have ? "Updating" : "Copying", what.c_str(),
+                          static_cast<int>(done * 100 / std::max<int64_t>(1, todo))));
+          }
+          return !cancel.load();
+        });
+        i = j;
+      }
+      LARGE_INTEGER end;
+      end.QuadPart = size;
+      if (ok) ok = SetFilePointerEx(h, end, nullptr, FILE_BEGIN) && SetEndOfFile(h);
+      CloseHandle(h);
+      if (!ok) {
+        DeleteFileW(stampPath.c_str());  // the copy is part old, part new: compare it all next time
+        if (!cancel) error = "The Mac stopped answering while copying " + what + ".";
+        return false;
+      }
+      logLine("mac %s: %s: fetched %zu of %lld MiB", host_.host.c_str(), what.c_str(), need.size(), static_cast<long long>(chunks));
+    }
+    // The log of recent changes.
+    std::string wal;
+    bool haveWal = s.get(macPath + "-wal", [&](const char* p, size_t n) { wal.append(p, n); return !cancel.load(); });
+    DeleteFileW((dest + L"-shm").c_str());
+    if (haveWal && !wal.empty()) writeFileAtomic(dest + L"-wal", wal);
+    else DeleteFileW((dest + L"-wal").c_str());
+    if (!stampOf(after)) return false;
+    if (after == before) {
+      writeFileAtomic(stampPath, before);
+      return true;
+    }
+    DeleteFileW(stampPath.c_str());
+    saved.clear();
+  }
+  if (!cancel) error = "The Mac's Photos library kept changing while it was being copied. Try again in a moment.";
+  return false;
+}
+
 bool MacSource::enumerate(const Batch& batch, const std::atomic<bool>& cancel, std::string& error) {
-  bool result = false;
+  std::wstring dir = appDir() + L"\\" + wide(id);
+  makeDirs(dir);
+  std::wstring db = dir + L"\\photos.sqlite", psi = dir + L"\\psi.sqlite";
+  std::string listing;
+  bool havePsi = false;
+  double t0 = nowSec();
+  setStatus("Connecting to " + name + "\xE2\x80\xA6");
   bool connected = withSession([&](Session& s) {
     std::string out;
     if (!s.run(kInfoScript, out)) { error = "The Mac stopped answering."; return true; }
@@ -865,239 +988,183 @@ bool MacSource::enumerate(const Batch& batch, const std::atomic<bool>& cancel, s
       error = info.locked.empty() ? "No Photos library was found in ~/Pictures on the Mac." : kNoAccess;
       return true;
     }
+    if (!info.sqlite) { error = "The Mac has no sqlite3, which Heirloom needs to read the Photos library."; return true; }
     lib_ = info.libs[0];
-    // A private, consistent snapshot of the database, so Photos can keep running.
-    std::string snap =
-        "L=" + shq(lib_) + "\n"
-        "D=\"$PWD/photos.sqlite\"\n"
-        "rm -f \"$D\"\n"
-        "if ! sqlite3 -readonly \"$L/database/Photos.sqlite\" \".backup '$D'\" 2>/dev/null; then\n"
-        "  cp \"$L/database/Photos.sqlite\" \"$D\" && { cp \"$L/database/Photos.sqlite-wal\" \"$D-wal\" 2>/dev/null; true; }\n"
-        "fi\n"
-        "[ -s \"$D\" ] && printf '%s' \"$D\"\n";
-    std::string e;
-    if (!s.run(snap, out, &e) || trim(out).empty()) {
-      error = "Could not read the Photos database on the Mac. " + e;
-      return true;
-    }
-    db_ = trim(out);
-    if (cancel) return true;
-
-    // Learn the schema: Apple renames tables and columns between macOS versions.
-    Json tables;
-    if (!query(s, "SELECT m.name AS t, p.name AS c FROM sqlite_master m JOIN pragma_table_info(m.name) p "
-                  "WHERE m.type='table' AND m.name LIKE 'Z%'",
-               tables, error))
-      return true;
-    Schema sc;
-    for (auto& r : tables.a) sc.cols[r["t"].str()].push_back(r["c"].str());
-    std::string A = sc.has("ZASSET") ? "ZASSET" : sc.has("ZGENERICASSET") ? "ZGENERICASSET" : "";
-    if (A.empty()) { error = "This Photos library's database is not one Camera Roll knows."; return true; }
-    auto col = [&](const std::string& t, const std::string& c, const std::string& as, const std::string& alias) {
-      return sc.has(t, c) ? alias + "." + c + " AS " + as : "NULL AS " + as;
-    };
-    const std::string AA = "ZADDITIONALASSETATTRIBUTES", EX = "ZEXTENDEDATTRIBUTES", DS = "ZASSETDESCRIPTION";
-    std::string sql = "SELECT a.Z_PK AS pk, " + col(A, "ZUUID", "uuid", "a") + ", " + col(A, "ZDIRECTORY", "dir", "a") +
-                      ", " + col(A, "ZFILENAME", "file", "a") + ", " + col(A, "ZDATECREATED", "created", "a") + ", " +
-                      col(A, "ZKIND", "kind", "a") + ", " + col(A, "ZKINDSUBTYPE", "sub", "a") + ", " +
-                      col(A, "ZWIDTH", "w", "a") + ", " + col(A, "ZHEIGHT", "h", "a") + ", " +
-                      col(A, "ZLATITUDE", "lat", "a") + ", " + col(A, "ZLONGITUDE", "lon", "a") + ", " +
-                      col(A, "ZFAVORITE", "fav", "a") + ", " + col(A, "ZDURATION", "dur", "a") + ", " +
-                      col(A, "ZAVALANCHEUUID", "burst", "a") + ", " + col(A, "ZHASADJUSTMENTS", "adj", "a");
-    std::string from = " FROM " + A + " a";
-    if (sc.has(AA)) {
-      sql += ", " + col(AA, "ZORIGINALFILENAME", "orig", "aa") + ", " + col(AA, "ZTITLE", "title", "aa") + ", " +
-             col(AA, "ZTIMEZONEOFFSET", "tz", "aa") + ", aa.Z_PK AS aapk";
-      from += " LEFT JOIN " + AA + " aa ON aa.ZASSET = a.Z_PK";
-      if (sc.has(DS, "ZLONGDESCRIPTION") && sc.has(DS, "ZASSETATTRIBUTES")) {
-        sql += ", ds.ZLONGDESCRIPTION AS caption";
-        from += " LEFT JOIN " + DS + " ds ON ds.ZASSETATTRIBUTES = aa.Z_PK";
-      }
-    }
-    if (sc.has(EX, "ZASSET")) {
-      sql += ", " + col(EX, "ZCAMERAMAKE", "make", "ex") + ", " + col(EX, "ZCAMERAMODEL", "model", "ex") + ", " +
-             col(EX, "ZLENSMODEL", "lens", "ex") + ", " + col(EX, "ZISO", "iso", "ex") + ", " +
-             col(EX, "ZAPERTURE", "fnum", "ex") + ", " + col(EX, "ZSHUTTERSPEED", "shutter", "ex") + ", " +
-             col(EX, "ZFOCALLENGTH", "focal", "ex");
-      from += " LEFT JOIN " + EX + " ex ON ex.ZASSET = a.Z_PK";
-    }
-    std::string where = " WHERE 1=1";
-    if (sc.has(A, "ZTRASHEDSTATE")) where += " AND a.ZTRASHEDSTATE = 0";
-    if (sc.has(A, "ZHIDDEN")) where += " AND a.ZHIDDEN = 0";
-    if (sc.has(A, "ZVISIBILITYSTATE")) where += " AND (a.ZVISIBILITYSTATE IS NULL OR a.ZVISIBILITYSTATE = 0)";
-    Json assets;
-    if (!query(s, sql + from + where, assets, error)) return true;
-    if (cancel) return true;
-
-    // Albums, people and keywords, each through whatever join table this version uses.
-    std::unordered_map<int64_t, std::vector<std::string>> albums, people, keywords;
-    for (auto& t : sc.cols) {
-      const std::string& name = t.first;
-      if (!startsWith(name, "Z_")) continue;
-      std::string albumCol = sc.colEnding(name, "ALBUMS"), assetCol = sc.colEnding(name, "ASSETS");
-      if (endsWith(name, "ASSETS") && !albumCol.empty() && !assetCol.empty() && sc.has("ZGENERICALBUM", "ZTITLE")) {
-        Json rows;
-        std::string q = "SELECT j." + assetCol + " AS a, g.ZTITLE AS t FROM " + name +
-                        " j JOIN ZGENERICALBUM g ON g.Z_PK = j." + albumCol + " WHERE g.ZTITLE IS NOT NULL AND g.ZTITLE <> ''" +
-                        (sc.has("ZGENERICALBUM", "ZTRASHEDSTATE") ? " AND g.ZTRASHEDSTATE = 0" : "") +
-                        (sc.has("ZGENERICALBUM", "ZKIND") ? " AND g.ZKIND = 2" : "");
-        std::string e2;
-        if (query(s, q, rows, e2))
-          for (auto& r : rows.a) albums[r["a"].i64()].push_back(r["t"].str());
-      }
-      std::string kwCol = sc.colEnding(name, "KEYWORDS"), aaCol = sc.colEnding(name, "ASSETATTRIBUTES");
-      if (endsWith(name, "KEYWORDS") && !kwCol.empty() && !aaCol.empty() && sc.has("ZKEYWORD", "ZTITLE") && sc.has(AA)) {
-        Json rows;
-        std::string q = "SELECT aa.ZASSET AS a, k.ZTITLE AS t FROM " + name + " j JOIN ZKEYWORD k ON k.Z_PK = j." +
-                        kwCol + " JOIN " + AA + " aa ON aa.Z_PK = j." + aaCol;
-        std::string e2;
-        if (query(s, q, rows, e2))
-          for (auto& r : rows.a) keywords[r["a"].i64()].push_back(r["t"].str());
-      }
-    }
-    if (sc.has("ZDETECTEDFACE") && sc.has("ZPERSON")) {
-      std::string fa = sc.has("ZDETECTEDFACE", "ZASSETFORFACE") ? "ZASSETFORFACE" : sc.has("ZDETECTEDFACE", "ZASSET") ? "ZASSET" : "";
-      std::string fp = sc.has("ZDETECTEDFACE", "ZPERSONFORFACE") ? "ZPERSONFORFACE" : sc.has("ZDETECTEDFACE", "ZPERSON") ? "ZPERSON" : "";
-      std::string nameExpr = sc.has("ZPERSON", "ZDISPLAYNAME") && sc.has("ZPERSON", "ZFULLNAME")
-                                 ? "COALESCE(NULLIF(p.ZDISPLAYNAME, ''), p.ZFULLNAME)"
-                                 : sc.has("ZPERSON", "ZFULLNAME") ? "p.ZFULLNAME" : "";
-      if (!fa.empty() && !fp.empty() && !nameExpr.empty()) {
-        Json rows;
-        std::string q = "SELECT DISTINCT f." + fa + " AS a, " + nameExpr + " AS t FROM ZDETECTEDFACE f JOIN ZPERSON p ON p.Z_PK = f." +
-                        fp + " WHERE " + nameExpr + " IS NOT NULL AND " + nameExpr + " <> ''";
-        std::string e2;
-        if (query(s, q, rows, e2))
-          for (auto& r : rows.a) people[r["a"].i64()].push_back(r["t"].str());
-      }
-    }
-    if (cancel) return true;
-
-    // Every file in the library, with sizes: originals, Live Photo videos, edits and previews.
-    std::string listing;
-    std::string ls = "cd " + shq(lib_) + " || exit 1\n"
-                     "find originals resources/renders resources/derivatives -type f "
-                     "\\( -name '*.jpeg' -o -name '*.jpg' -o -name '*.heic' -o -name '*.mov' -o -name '*.mp4' -o "
-                     "-name '*.png' -o -name '*.dng' -o -name '*.tif' -o -name '*.tiff' -o -name '*.gif' -o -name '*.JPG' -o "
-                     "-name '*.HEIC' -o -name '*.MOV' -o -name '*.PNG' -o -name '*.MP4' -o -name '*.webp' -o -name '*.avif' \\) "
-                     "-exec stat -f '%z %N' {} + 2>/dev/null\n";
-    if (!s.run(ls, listing, &e)) { error = "The Mac stopped answering while listing files."; return true; }
-    struct Res { std::string original, live, render, renderVideo, thumb; int thumbRank = 99; int64_t origSize = 0, liveSize = 0; };
-    std::unordered_map<std::string, Res> byUuid;
-    std::unordered_map<std::string, int64_t> sizes;
-    for (auto& line : split(listing, '\n')) {
-      size_t sp = line.find(' ');
-      if (sp == std::string::npos) continue;
-      int64_t sz = _strtoi64(line.c_str(), nullptr, 10);
-      std::string path = line.substr(sp + 1);
-      sizes[path] = sz;
-      std::string file = baseName(path);
-      size_t cut = file.find_first_of("_.");
-      if (cut == std::string::npos) continue;
-      std::string uuid = file.substr(0, cut), rest = file.substr(cut);
-      Res& r = byUuid[uuid];
-      std::string ext = extOf(file);
-      if (startsWith(path, "originals/")) {
-        if (rest == "_3.mov" || (startsWith(rest, "_3") && ext == "MOV")) { r.live = path; r.liveSize = sz; }
-      } else if (startsWith(path, "resources/renders/")) {
-        if (ext == "MOV" || ext == "MP4") { if (rest.find("_2_") != std::string::npos || r.renderVideo.empty()) r.renderVideo = path; }
-        else if (startsWith(rest, "_1_201_a")) r.render = path;
-        else if (r.render.empty() && rest.find("_a.") != std::string::npos) r.render = path;
-      } else if (startsWith(path, "resources/derivatives/")) {
-        int rank = startsWith(rest, "_1_105_c") ? 0 : path.find("/masters/") != std::string::npos ? 2 : 1;
-        if (ext == "JPEG" || ext == "JPG") {
-          if (rank < r.thumbRank) { r.thumb = path; r.thumbRank = rank; }
-        }
-      }
-    }
-
-    std::vector<SourceFile> files;
-    for (auto& a : assets.a) {
+    setStatus("Reading the Mac's Photos library\xE2\x80\xA6");
+    std::string err;
+    if (!fetchDb(s, lib_ + "/database/Photos.sqlite", db, "the Photos library", cancel, err)) {
       if (cancel) return true;
-      std::string uuid = a["uuid"].str(), dir = a["dir"].str(), file = a["file"].str();
-      if (uuid.empty() || file.empty()) continue;
-      std::string path = "originals/" + (dir.empty() ? std::string() : dir + "/") + file;
-      auto sz = sizes.find(path);
-      if (sz == sizes.end()) continue;  // not on this Mac (or a shared item): nothing to show
-      auto res = byUuid.find(uuid);
-      Res r = res == byUuid.end() ? Res{} : res->second;
-      auto m = std::make_shared<Meta>();
-      bool haveTz = !a["tz"].isNull();
-      m->taken = wallFromCoreData(a["created"].num(), haveTz, a["tz"].num());
-      m->width = static_cast<int>(a["w"].i64());
-      m->height = static_cast<int>(a["h"].i64());
-      m->make = a["make"].str();
-      m->model = a["model"].str();
-      m->lens = a["lens"].str();
-      m->iso = static_cast<int>(a["iso"].i64());
-      m->fnumber = std::round(a["fnum"].num() * 10) / 10;
-      m->exposure = exposureText(a["shutter"].num());
-      m->focal = std::round(a["focal"].num() * 10) / 10;
-      double lat = a["lat"].num(-180), lon = a["lon"].num(-180);
-      if (lat > -90.5 && lat < 90.5 && lon > -180.5 && lon < 180.5 && !(lat == 0 && lon == 0) && lat != -180) {
-        m->hasLocation = true;
-        m->lat = std::round(lat * 1e6) / 1e6;
-        m->lon = std::round(lon * 1e6) / 1e6;
-      }
-      int kind = static_cast<int>(a["kind"].i64()), sub = static_cast<int>(a["sub"].i64());
-      if (kind == 1) m->duration = a["dur"].num();
-      if (sub == 1) m->panorama = true;
-      if (sub == 10) m->userComment = "Screenshot";
-      m->burstId = a["burst"].str();
-      m->caption = a["caption"].str();
-      m->title = a["title"].str();
-      m->favorite = a["fav"].i64() != 0;
-      int64_t pk = a["pk"].i64();
-      if (auto it = albums.find(pk); it != albums.end()) m->albums = it->second;
-      if (auto it = people.find(pk); it != people.end()) {
-        m->people = it->second;
-        std::sort(m->people.begin(), m->people.end());
-        m->people.erase(std::unique(m->people.begin(), m->people.end()), m->people.end());
-      }
-      if (auto it = keywords.find(pk); it != keywords.end()) {
-        for (auto& k : it->second) m->keywords += (m->keywords.empty() ? "" : ", ") + k;
-      }
-      m->complete = true;  // the library knows it all; no need to read the file
-
-      std::string orig = a["orig"].str();
-      if (orig.empty()) orig = file;
-      SourceFile f;
-      f.path = path;
-      f.name = orig;
-      f.size = sz->second;
-      f.modified = m->taken;
-      f.meta = m;
-      f.group = uuid;
-      f.thumbRef = r.thumb;
-      bool adjusted = a["adj"].i64() != 0;
-      if (adjusted) f.renderRef = kind == 1 ? r.renderVideo : r.render;
-      files.push_back(f);
-      if (!r.live.empty() && kind == 0) {
-        SourceFile v;
-        v.path = r.live;
-        v.name = stemOf(orig) + ".MOV";
-        v.size = r.liveSize;
-        v.modified = m->taken;
-        v.group = uuid;
-        files.push_back(std::move(v));
-      }
-      if (files.size() >= 1000) batch(std::move(files)), files.clear();
+      if (!fileExists(db)) { error = err.empty() ? "Could not read the Photos database on the Mac." : err; return true; }
+      logLine("mac %s: using the cached library (%s)", host_.host.c_str(), err.c_str());
     }
-    if (!files.empty()) batch(std::move(files));
-    logLine("mac %s: %zu assets, %zu albums links, %zu people links", host_.host.c_str(), assets.a.size(), albums.size(),
-            people.size());
-    result = !cancel;
+    if (cancel) return true;
+    // The search index (older macOS keeps it apart; newer ones inside Photos.sqlite).
+    std::string e2;
+    havePsi = fetchDb(s, lib_ + "/database/search/psi.sqlite", psi, "the search index", cancel, e2) || fileExists(psi);
+    if (cancel) return true;
+    // Every file in the library, with sizes: originals, Live Photo videos, edits and previews.
+    // Photos records every change in its database, so an unchanged database means unchanged files.
+    std::string walBytes, stampText;
+    readFile(db + L"-wal", walBytes);
+    readFile(db + L".stamp", stampText);
+    std::string listKey = lib_ + "|" + trim(stampText) + "|" + hash16(walBytes);
+    std::wstring listPath = dir + L"\\files.txt";
+    std::string cached;
+    if (!trim(stampText).empty() && readFile(listPath, cached) && startsWith(cached, listKey + "\n")) {
+      listing = cached.substr(listKey.size() + 1);
+      return true;
+    }
+    setStatus("Listing the Mac's photos\xE2\x80\xA6");
+    std::string ls = "cd " + shq(lib_) + " || exit 1\n"
+                     "set --\n"
+                     "for d in originals resources/renders resources/derivatives scopes/cloudsharing resources/cloudsharing; do\n"
+                     "  [ -d \"$d\" ] && set -- \"$@\" \"$d\"\n"
+                     "done\n"
+                     "[ $# -gt 0 ] || exit 0\n"
+                     "find \"$@\" -type f "
+                     "\\( -iname '*.jpeg' -o -iname '*.jpg' -o -iname '*.heic' -o -iname '*.mov' -o -iname '*.mp4' -o "
+                     "-iname '*.png' -o -iname '*.dng' -o -iname '*.tif' -o -iname '*.tiff' -o -iname '*.gif' -o -iname '*.webp' -o "
+                     "-iname '*.avif' -o -iname '*.cr2' -o -iname '*.cr3' -o -iname '*.nef' -o -iname '*.arw' -o -iname '*.raf' \\) "
+                     "-exec stat -f '%z %N' {} + 2>/dev/null\n";
+    std::string e;
+    if (!s.run(ls, listing, &e)) { error = "The Mac stopped answering while listing files."; return true; }
+    writeFileAtomic(listPath, listKey + "\n" + listing);
     return true;
   });
-  if (!connected && error.empty()) {
-    std::string e;
-    {
-      std::lock_guard<std::mutex> lk(poolMu_);
-      if (!pool_.empty()) e = pool_[0]->session.errors();
+  if (!connected) {
+    setStatus({});
+    if (error.empty()) {
+      std::string e;
+      {
+        std::lock_guard<std::mutex> lk(poolMu_);
+        if (!pool_.empty()) e = pool_[0]->session.errors();
+      }
+      std::string x = explainSshError(e);
+      error = x == "needs-key" ? "This PC is not allowed to sign in to the Mac any more. Add the Mac again." : x;
     }
-    std::string x = explainSshError(e);
-    error = x == "needs-key" ? "This PC is not allowed to sign in to the Mac any more. Add the Mac again." : x;
+    return false;
   }
-  return result;
+  if (cancel || !error.empty()) { setStatus({}); return false; }
+
+  setStatus("Reading the Mac's Photos library\xE2\x80\xA6");
+  std::string err;
+  auto model = loadPhotos(db, err, havePsi ? psi : std::wstring());
+  if (!model) {
+    error = err.empty() ? "Could not read the Mac's Photos library." : err;
+    setStatus({});
+    return false;
+  }
+  logLine("mac %s: %s", host_.host.c_str(), model->summary.c_str());
+
+  struct Res { std::string live, render, renderVideo, thumb; int thumbRank = 99; int64_t liveSize = 0; };
+  std::unordered_map<std::string, Res> byUuid;
+  std::unordered_map<std::string, int64_t> sizes;
+  auto rank0 = [](const Res& r) { return r.thumbRank > 0; };
+  // Shared-album files by "FOLDER/NAME" (upper case, up to the first dot): the database's name and
+  // extension do not always match what is on disk (UUID.MOV for a .MP4, .jpg for .JPG).
+  std::unordered_map<std::string, std::string> sharedStill, sharedVideo;
+  for (auto& line : split(listing, '\n')) {
+    size_t sp = line.find(' ');
+    if (sp == std::string::npos) continue;
+    int64_t sz = _strtoi64(line.c_str(), nullptr, 10);
+    std::string path = line.substr(sp + 1);
+    sizes[path] = sz;
+    for (const char* root : {"scopes/cloudsharing/data/", "resources/cloudsharing/data/"}) {
+      if (!startsWith(path, root)) continue;
+      std::string rel = path.substr(strlen(root));
+      size_t slash = rel.rfind('/');
+      std::string name = slash == std::string::npos ? rel : rel.substr(slash + 1);
+      if (upper(name).find(".POSTER.") != std::string::npos) break;
+      std::string key = upper(rel.substr(0, slash == std::string::npos ? 0 : slash + 1) + name.substr(0, name.find('.')));
+      std::string x = extOf(name);
+      bool video = x == "MOV" || x == "MP4" || x == "M4V";
+      (video ? sharedVideo : sharedStill)[key] = path;
+      break;
+    }
+    std::string file = baseName(path);
+    size_t cut = file.find_first_of("_.");
+    if (cut == std::string::npos) continue;
+    std::string uuid = file.substr(0, cut), rest = file.substr(cut);
+    Res& r = byUuid[uuid];
+    std::string ext = extOf(file);
+    if (startsWith(path, "originals/")) {
+      if (startsWith(rest, "_3") && ext == "MOV") { r.live = path; r.liveSize = sz; }
+    } else if (startsWith(path, "resources/renders/")) {
+      if (ext == "MOV" || ext == "MP4") { if (rest.find("_2_") != std::string::npos || r.renderVideo.empty()) r.renderVideo = path; }
+      else if (startsWith(rest, "_1_201_a")) r.render = path;
+      else if (r.render.empty() && rest.find("_a.") != std::string::npos) r.render = path;
+    } else if (path.find("cloudsharing/resources/derivatives/") != std::string::npos) {
+      if (startsWith(rest, "_4_5005_c") && rank0(r)) { r.thumb = path; r.thumbRank = 0; }
+    } else if (startsWith(path, "resources/derivatives/")) {
+      int rank = startsWith(rest, "_1_105_c") ? 0 : path.find("/masters/") != std::string::npos ? 2 : 1;
+      if ((ext == "JPEG" || ext == "JPG") && rank < r.thumbRank) { r.thumb = path; r.thumbRank = rank; }
+    }
+  }
+
+  std::vector<SourceFile> files;
+  files.reserve(model->assets.size() + 1000);
+  int missing = 0, lives = 0, edits = 0, previews = 0;
+  for (int i = 0; i < static_cast<int>(model->assets.size()); i++) {
+    if (cancel) { setStatus({}); return false; }
+    const PhotoAsset& a = model->assets[i];
+    std::string sub = (a.dir.empty() ? std::string() : a.dir + "/");
+    std::string path = "originals/" + sub + a.file;
+    auto sz = sizes.find(path);
+    auto res = byUuid.find(a.uuid);
+    Res r = res == byUuid.end() ? Res{} : res->second;
+    bool previewOnly = false;
+    if (sz == sizes.end()) {
+      // Shared albums keep their own folder.
+      auto& pool = a.kind == 1 ? sharedVideo : sharedStill;
+      for (const std::string& key : {upper(sub + a.file.substr(0, a.file.find('.'))), upper(sub + a.uuid)}) {
+        auto f = pool.find(key);
+        if (f != pool.end()) { sz = sizes.find(f->second); break; }
+      }
+      // A shared photo the Mac never downloaded: Photos shows its preview, and so can we.
+      if (sz == sizes.end() && a.kind == 0 && (a.meta->apple & AF_SHARED) && !r.thumb.empty()) {
+        sz = sizes.find(r.thumb);
+        previewOnly = sz != sizes.end();
+      }
+      if (sz != sizes.end()) path = sz->first;
+    }
+    if (sz == sizes.end()) { missing++; continue; }  // not on this Mac (iCloud-only, or not downloaded)
+    if (previewOnly) previews++;
+    std::string orig = a.original.empty() ? a.file : a.original;
+    if (previewOnly) orig = stemOf(orig) + ".jpeg";
+    SourceFile f;
+    f.path = path;
+    f.name = orig;
+    f.size = sz->second;
+    f.modified = a.meta->taken;
+    f.meta = a.meta;
+    f.group = a.uuid;
+    f.asset = i;
+    f.thumbRef = r.thumb;
+    if (a.adjusted) {
+      f.renderRef = a.kind == 1 ? r.renderVideo : r.render;
+      if (!f.renderRef.empty()) edits++;
+    }
+    files.push_back(std::move(f));
+    if (!r.live.empty() && a.kind == 0) {
+      SourceFile v;
+      v.path = r.live;
+      v.name = stemOf(orig) + ".MOV";
+      v.size = r.liveSize;
+      v.modified = a.meta->taken;
+      v.group = a.uuid;
+      files.push_back(std::move(v));
+      lives++;
+    }
+  }
+  logLine("mac %s: listed %zu files (%d edits, %d live videos, %d shared previews, %d not on the Mac) in %.1fs", host_.host.c_str(),
+          files.size(), edits, lives, previews, missing, nowSec() - t0);
+  {
+    std::lock_guard<std::mutex> lk(statusMu_);
+    model_ = model;
+    status_.clear();
+  }
+  batch(std::move(files));
+  return !cancel;
 }
 
 }  // namespace

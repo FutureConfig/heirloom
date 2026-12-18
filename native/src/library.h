@@ -22,7 +22,11 @@ extern void (*g_libraryWake)();
 enum ItemFlag : uint32_t {
   F_VIDEO = 1, F_LIVE = 2, F_SELFIE = 4, F_SCREENSHOT = 8, F_PANO = 16, F_EDITED = 32, F_RAW = 64,
   F_BURST = 128, F_LOCATION = 256, F_FAVORITE = 512,
+  // From a Photos library (iPhone, Mac):
+  F_PORTRAIT = 1u << 10, F_SLOMO = 1u << 11, F_TIMELAPSE = 1u << 12, F_SCREENREC = 1u << 13, F_SPATIAL = 1u << 14,
+  F_DUPLICATE = 1u << 15, F_HIDDEN = 1u << 16, F_TRASHED = 1u << 17, F_SHARED = 1u << 18,  // last three: not in the library view
 };
+constexpr uint32_t F_SET_ASIDE = F_HIDDEN | F_TRASHED | F_SHARED;
 
 struct Item {
   SourceFile f;
@@ -61,12 +65,14 @@ struct ThumbEvent { Item* item; Pixels px; };
 struct FullEvent { Item* item; Pixels px; int fullW, fullH; bool failed; };
 struct LocalEvent { Item* item; std::wstring path; bool failed; };
 struct TagsEvent { Item* item; std::vector<Tag> tags; };
+struct CropEvent { std::string key; Pixels px; };
 
 struct Events {
   std::vector<ThumbEvent> thumbs;
   std::vector<FullEvent> full;
   std::vector<LocalEvent> local;
   std::vector<TagsEvent> tags;
+  std::vector<CropEvent> crops;
   bool changed = false;  // items or metadata changed: rebuild the view
 };
 
@@ -77,6 +83,7 @@ class Library {
   Library(const Library&) = delete;
 
   std::shared_ptr<Source> source;
+  std::shared_ptr<const PhotosModel> photos;   // what the source's Photos library knows (Item::f.asset indexes it)
   std::vector<std::unique_ptr<Item>> items;  // every file, companions included
   std::vector<Item*> shown;                  // what the grid can show (companions folded in)
   std::unordered_map<std::string, Item*> byPath;
@@ -103,6 +110,8 @@ class Library {
   void wantLocal(Item* it);
   /** Every metadata tag in the file. */
   void wantTags(Item* it);
+  /** A sharp crop of the displayed photo (x, y, w, h: 0..1), `edge` pixels square-ish; cached on disk by `key`. */
+  void wantCrop(Item* it, float x, float y, float w, float h, int edge, const std::string& key);
   /** Read ahead into memory (remote sources), for quick next/previous in the viewer. */
   void prefetch(Item* it);
   void setBackground(bool on);
@@ -118,7 +127,7 @@ class Library {
   static void arrange(std::vector<std::unique_ptr<Item>>& all, std::vector<Item*>& shown);
 
  private:
-  enum class JobType { Thumb, Full, Local, Tags, Prefetch, Index };
+  enum class JobType { Thumb, Full, Local, Tags, Prefetch, Index, Crop };
   struct Job {
     JobType type;
     Item* item;
@@ -128,9 +137,11 @@ class Library {
     bool needIndex;
     int edge;
     std::string ext;
+    float crop[4] = {0, 0, 0, 0};
+    std::string key;
   };
   struct Result {
-    enum { Files, ListDone, Meta, Thumb, Full, Local, Tags, ThumbSaved, Done } kind;
+    enum { Files, ListDone, Meta, Thumb, Full, Local, Tags, ThumbSaved, Done, Crop } kind;
     uint64_t gen = 0;
     Item* item = nullptr;
     std::vector<SourceFile> files;
@@ -141,6 +152,7 @@ class Library {
     std::wstring path;
     std::vector<Tag> tags;
     std::string error;
+    std::string key;
   };
 
   void loadIndex();
@@ -153,6 +165,7 @@ class Library {
   void worker(int n);
   void run(Job& j);
   void doThumb(Job& j);
+  void doCrop(Job& j);
   bool indexFile(Job& j, Pixels* thumbOut);
   bool readBytes(const SourceFile& f, Bytes& out, const std::string& ref = {});
   void trimFileCache();

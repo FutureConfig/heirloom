@@ -1,10 +1,12 @@
-// Camera Roll, native: a Win32 window drawn with Direct2D on its own render thread.
+// Heirloom: a Win32 window drawn with Direct2D on its own render thread.
 // The window thread only gathers input and runs the few things that need it (file dialogs,
 // device notifications); everything else, the photo library included, lives on the render
 // thread, which draws whenever something changed and every refresh while anything moves.
 #include "exporter.h"
+#include "ios.h"
 #include "library.h"
 #include "mac.h"
+#include "photos.h"
 #include "ui.h"
 #include "video.h"
 
@@ -70,7 +72,8 @@ static void request(int kind, std::wstring arg = {}) {
 struct Settings {
   int size = 1;  // 0 S, 1 M, 2 L, 3 XL
   int sort = 0;  // newest, oldest, name, largest
-  int group = 0; // month, day, year, folder, none
+  int group = 0; // month, day, year, folder, none, moment
+  int groupPhotos = 5;  // the same, for Photos libraries (iPhone, Mac): moments
   bool details = true;
   std::vector<std::wstring> recent;
   std::vector<MacHost> macs;
@@ -91,6 +94,7 @@ static void loadSettings() {
   S.size = std::clamp(static_cast<int>(j["size"].i64(1)), 0, 3);
   S.sort = std::clamp(static_cast<int>(j["sort"].i64(0)), 0, 3);
   S.group = std::clamp(static_cast<int>(j["group"].i64(0)), 0, 4);
+  S.groupPhotos = std::clamp(static_cast<int>(j["groupPhotos"].i64(5)), 0, 5);
   S.details = j["details"].boolean(true);
   for (auto& r : j["recent"].a) S.recent.push_back(wide(r.str()));
   for (auto& m : j["macs"].a) {
@@ -120,7 +124,7 @@ static void loadSettings() {
 static void saveSettings() {
   JsonOut o;
   o.beginObj();
-  o.ki("size", S.size).ki("sort", S.sort).ki("group", S.group).kb("details", S.details);
+  o.ki("size", S.size).ki("sort", S.sort).ki("group", S.group).ki("groupPhotos", S.groupPhotos).kb("details", S.details);
   o.key("recent").beginArr();
   for (auto& r : S.recent) o.str(utf8(r));
   o.endArr();
@@ -145,14 +149,16 @@ static void saveSettings() {
 
 // ---- sources ---------------------------------------------------------------------------------------
 struct SourceEntry {
-  enum Kind { Device, Mac, Folder } kind;
+  enum Kind { Device, Mac, Folder, Iphone } kind;
   std::string id, name, sub;
   DeviceInfo dev;
+  IosDevice ios;
   MacHost mac;
   std::wstring folder;
   bool present = true;
 };
 static std::vector<DeviceInfo> g_devices;
+static std::vector<IosDevice> g_iphones;  // through Apple's service (Apple Devices installed)
 static std::vector<SourceEntry> g_sources;
 static std::string g_currentId;
 static std::unique_ptr<Library> g_lib;
@@ -162,7 +168,24 @@ static std::string g_openingName;
 
 static void rebuildSources() {
   g_sources.clear();
+  for (auto& d : g_iphones) {
+    SourceEntry e{SourceEntry::Iphone};
+    e.name = d.name.empty() ? "iPhone" : d.name;
+    e.sub = "Connected by USB \xC2\xB7 Photos library";
+    e.ios = d;
+    e.id = "ios:" + d.udid;
+    g_sources.push_back(e);
+  }
   for (auto& d : g_devices) {
+    // A phone Apple's service already has: the Photos library beats the plain camera roll.
+    std::wstring pnp = lowerW(d.pnpId);
+    bool dup = false;
+    for (auto& i : g_iphones) {
+      std::string u = lower(i.udid);
+      u.erase(std::remove(u.begin(), u.end(), '-'), u.end());
+      if (!u.empty() && pnp.find(wide(u)) != std::wstring::npos) dup = true;
+    }
+    if (dup || (d.apple && !g_iphones.empty() && g_iphones.size() == 1 && std::count_if(g_devices.begin(), g_devices.end(), [](const DeviceInfo& x) { return x.apple; }) == 1)) continue;
     SourceEntry e{SourceEntry::Device};
     e.name = d.name.empty() ? "Device" : d.name;
     e.sub = d.apple ? "Connected by USB" : d.manufacturer;
@@ -173,7 +196,8 @@ static void rebuildSources() {
   for (auto& m : S.macs) {
     SourceEntry e{SourceEntry::Mac};
     e.name = m.name.empty() ? m.host : m.name;
-    e.sub = m.host;
+    // Each account on a Mac has its own Photos library, so say whose this is.
+    e.sub = m.user.empty() ? m.host : m.user + "\xE2\x80\x99s library";
     e.mac = m;
     e.id = m.id();
     g_sources.push_back(e);
@@ -200,14 +224,19 @@ static void rebuildSources() {
 }
 
 // ---- the view: what the grid shows -------------------------------------------------------------------
-enum Filter { FL_ALL, FL_PHOTOS, FL_VIDEOS, FL_LIVE, FL_SELFIES, FL_SCREENSHOTS, FL_PANOS, FL_EDITED, FL_BURSTS, FL_RAW,
-              FL_PLACES, FL_FAVS, FL_ALBUM, FL_PERSON, FL_COUNT };
-static const char* kFilterName[] = {"All items", "Photos", "Videos", "Live Photos", "Selfies", "Screenshots",
-                                    "Panoramas", "Edited", "Bursts", "RAW", "Places", "Favourites", "", ""};
-static const wchar_t kFilterIcon[] = {ic::all, ic::photo, ic::video, ic::liveRing, ic::selfie, ic::screenshot,
-                                      ic::pano, ic::edit, ic::burst, ic::raw, ic::pin, ic::heart, ic::album, ic::person};
+enum Filter { FL_ALL, FL_FAVS, FL_PLACES,
+              FL_PHOTOS, FL_VIDEOS, FL_LIVE, FL_PORTRAIT, FL_SELFIES, FL_PANOS, FL_SLOMO, FL_TIMELAPSE, FL_SCREENSHOTS,
+              FL_SCREENREC, FL_SPATIAL, FL_BURSTS, FL_RAW, FL_EDITED,
+              FL_DUPLICATES, FL_HIDDEN, FL_DELETED,
+              FL_ALBUM, FL_PERSON, FL_COLLECTION, FL_PPERSON, FL_COUNT };
+static const char* kFilterName[] = {"All items", "Favourites", "Places", "Photos", "Videos", "Live Photos", "Portrait", "Selfies",
+                                    "Panoramas", "Slo-mo", "Time-lapse", "Screenshots", "Screen recordings", "Spatial", "Bursts", "RAW",
+                                    "Edited", "Duplicates", "Hidden", "Recently deleted", "", "", "", ""};
+static const wchar_t kFilterIcon[] = {ic::all, ic::heart, ic::pin, ic::photo, ic::video, ic::liveRing, ic::person, ic::selfie,
+                                      ic::pano, ic::stopwatch, ic::clock, ic::screenshot, ic::monitor, ic::cube, ic::burst, ic::raw,
+                                      ic::edit, ic::copy, ic::hide, ic::trash, ic::album, ic::person, ic::album, ic::person};
 static int g_filter = FL_ALL;
-static std::string g_filterArg;  // album / person
+static std::string g_filterArg;  // album / person (sources without a Photos library)
 static TextField g_search;
 static std::vector<Item*> g_view;
 struct Group { std::string title, sub; int start = 0, count = 0; };
@@ -218,29 +247,97 @@ static int64_t g_viewRev = -1;
 static bool g_viewDirty = true;
 static double g_viewBuiltAt = 0;
 
+// What a Photos library adds: browsing its memories, trips, people and places, and opening one.
+enum Browse { BR_NONE, BR_MEMORIES, BR_TRIPS, BR_PEOPLE, BR_PLACES };
+static const char* kBrowseName[] = {"", "Memories", "Trips", "People & Pets", "Places"};
+static int g_browse = BR_NONE;      // a page of cards instead of the grid
+static int g_browseBack = BR_NONE;  // the page a collection was opened from
+static int g_coll = -1;             // FL_COLLECTION: into photos->collections; FL_PPERSON: into photos->people
+static std::vector<uint8_t> g_member;  // per asset: in the open collection / person
+static const PhotosModel* g_memberOf = nullptr;
+static std::vector<Item*> g_itemOfAsset;  // asset -> its item
+static std::map<std::string, ComPtr<ID2D1Bitmap>> g_crops;  // sharp face crops by key
+static std::set<std::string> g_cropWanted;
+
+static const PhotosModel* photosNow() { return g_lib && g_lib->photos ? g_lib->photos.get() : nullptr; }
+static const PhotoAsset* assetOf(const Item* i) {
+  const PhotosModel* m = photosNow();
+  return m ? m->asset(i->f.asset) : nullptr;
+}
+static Item* itemOfAsset(int a) { return a >= 0 && a < static_cast<int>(g_itemOfAsset.size()) ? g_itemOfAsset[a] : nullptr; }
+
+static void rebuildMembership() {
+  const PhotosModel* m = photosNow();
+  g_memberOf = m;
+  g_member.assign(m ? m->assets.size() : 0, 0);
+  if (!m) return;
+  if (g_filter == FL_COLLECTION && g_coll >= 0 && g_coll < static_cast<int>(m->collections.size()))
+    for (int a : m->collections[g_coll].assets) g_member[a] = 1;
+  if (g_filter == FL_PPERSON && g_coll >= 0 && g_coll < static_cast<int>(m->people.size()))
+    for (int a : m->people[g_coll].assets) g_member[a] = 1;
+}
+
+static int groupMode() {
+  int mode = photosNow() ? S.groupPhotos : S.group;
+  if (mode == 5 && !photosNow()) mode = 0;
+  return (S.sort >= 2 && mode != 3) ? 4 : mode;  // date groups only make sense sorted by date
+}
+
 static bool passes(Item* i, int f) {
   uint32_t fl = i->flags;
   switch (f) {
+    case FL_HIDDEN: return (fl & F_HIDDEN) && !(fl & F_TRASHED);
+    case FL_DELETED: return fl & F_TRASHED;
+    case FL_COLLECTION:
+    case FL_PPERSON: {
+      int a = i->f.asset;
+      if (a < 0 || a >= static_cast<int>(g_member.size()) || !g_member[a]) return false;
+      return !(fl & (F_HIDDEN | F_TRASHED));
+    }
+    default: break;
+  }
+  if (fl & F_SET_ASIDE) return false;  // hidden, deleted and shared-album items have their own places
+  switch (f) {
     case FL_ALL: return true;
+    case FL_FAVS: return fl & F_FAVORITE;
+    case FL_PLACES: return fl & F_LOCATION;
     case FL_PHOTOS: return !(fl & F_VIDEO);
     case FL_VIDEOS: return fl & F_VIDEO;
     case FL_LIVE: return fl & F_LIVE;
+    case FL_PORTRAIT: return fl & F_PORTRAIT;
     case FL_SELFIES: return fl & F_SELFIE;
-    case FL_SCREENSHOTS: return fl & F_SCREENSHOT;
     case FL_PANOS: return fl & F_PANO;
-    case FL_EDITED: return fl & F_EDITED;
+    case FL_SLOMO: return fl & F_SLOMO;
+    case FL_TIMELAPSE: return fl & F_TIMELAPSE;
+    case FL_SCREENSHOTS: return fl & F_SCREENSHOT;
+    case FL_SCREENREC: return fl & F_SCREENREC;
+    case FL_SPATIAL: return fl & F_SPATIAL;
     case FL_BURSTS: return fl & F_BURST;
     case FL_RAW: return fl & F_RAW;
-    case FL_PLACES: return fl & F_LOCATION;
-    case FL_FAVS: return fl & F_FAVORITE;
+    case FL_EDITED: return fl & F_EDITED;
+    case FL_DUPLICATES: return fl & F_DUPLICATE;
     case FL_ALBUM: return i->meta && std::find(i->meta->albums.begin(), i->meta->albums.end(), g_filterArg) != i->meta->albums.end();
     case FL_PERSON: return i->meta && std::find(i->meta->people.begin(), i->meta->people.end(), g_filterArg) != i->meta->people.end();
   }
   return true;
 }
 
+static std::string dateRange(Wall a, Wall b) {
+  if (!a) return {};
+  Civil x = civil(a), y = civil(b ? b : a);
+  if (x.y == y.y && x.mo == y.mo && x.d == y.d) return fmt("%d %s %d", x.d, monthName(x.mo), x.y);
+  if (x.y == y.y && x.mo == y.mo) return fmt("%d\xE2\x80\x93%d %s %d", x.d, y.d, monthName(x.mo), x.y);
+  if (x.y == y.y) return fmt("%d %s \xE2\x80\x93 %d %s %d", x.d, monthShort(x.mo), y.d, monthShort(y.mo), x.y);
+  return fmt("%d %s %d \xE2\x80\x93 %d %s %d", x.d, monthShort(x.mo), x.y, y.d, monthShort(y.mo), y.y);
+}
+
 static std::string groupKey(Item* i, int mode) {
   if (mode == 3) return i->folder;
+  if (mode == 5) {
+    const PhotoAsset* a = assetOf(i);
+    if (a && a->moment >= 0) return "m" + std::to_string(a->moment);
+    mode = 1;  // no moment (shared albums): by day
+  }
   if (!i->taken) return "~";
   Civil c = civil(i->taken);
   if (mode == 0) return fmt("%04d-%02d", c.y, c.mo);
@@ -248,10 +345,27 @@ static std::string groupKey(Item* i, int mode) {
   if (mode == 2) return fmt("%04d", c.y);
   return "";
 }
-static std::string groupTitle(Item* i, int mode) {
+/** Title, and what goes before the counts in the subtitle. */
+static std::string groupTitle(Item* i, int mode, std::string& lead) {
+  lead.clear();
   if (mode == 3) return i->folder.empty() ? "(top level)" : i->folder;
+  const PhotosModel* m = photosNow();
+  const PhotoAsset* a = assetOf(i);
+  if (mode == 5 && a && a->moment >= 0) {
+    const PhotoCollection& c = m->collections[a->moment];
+    std::string when = dateRange(c.start, c.end);
+    if (c.title.empty()) return when;
+    lead = when;
+    return c.title;
+  }
+  if (mode == 5) mode = 1;
   if (!i->taken) return "Unknown date";
   Civil c = civil(i->taken);
+  if (mode == 1 && a && a->day >= 0) {
+    // Photos' name for the day ("Navy Pier", "Christmas Day").
+    const PhotoCollection& d = m->collections[a->day];
+    lead = d.title;
+  }
   if (mode == 0) return fmt("%s %d", monthName(c.mo), c.y);
   if (mode == 1) return fmt("%s %d %s %d", dayName(c.wday), c.d, monthName(c.mo), c.y);
   if (mode == 2) return fmt("%d", c.y);
@@ -266,8 +380,17 @@ static void rebuildView() {
   for (auto& c : g_counts) c = 0;
   g_albums.clear();
   g_people.clear();
+  g_itemOfAsset.clear();
   if (!g_lib) return;
   g_viewRev = g_lib->revision;
+  const PhotosModel* pm = photosNow();
+  if (pm) {
+    g_itemOfAsset.assign(pm->assets.size(), nullptr);
+    for (Item* i : g_lib->shown)
+      if (i->f.asset >= 0 && i->f.asset < static_cast<int>(pm->assets.size())) g_itemOfAsset[i->f.asset] = i;
+  }
+  if (pm != g_memberOf) rebuildMembership();
+  if ((g_filter == FL_COLLECTION || g_filter == FL_PPERSON) && !pm) g_filter = FL_ALL;
   std::vector<std::string> terms;
   for (auto& t : split(lower(trim(g_search.value())), ' '))
     if (!t.empty()) terms.push_back(t);
@@ -275,7 +398,7 @@ static void rebuildView() {
   for (Item* i : g_lib->shown) {
     for (int f = 0; f < FL_ALBUM; f++)
       if (passes(i, f)) g_counts[f]++;
-    if (i->meta) {
+    if (i->meta && !pm) {
       for (auto& a : i->meta->albums) albums[a]++;
       for (auto& p : i->meta->people) people[p]++;
     }
@@ -298,27 +421,32 @@ static void rebuildView() {
     case 2: std::stable_sort(g_view.begin(), g_view.end(), [](Item* a, Item* b) { return a->f.name < b->f.name; }); break;
     case 3: std::stable_sort(g_view.begin(), g_view.end(), [](Item* a, Item* b) { return a->f.size > b->f.size; }); break;
   }
-  int mode = (S.sort >= 2 && S.group <= 2) ? 4 : S.group;  // date groups only make sense sorted by date
+  int mode = groupMode();
+  std::vector<std::string> leads;
   if (mode == 4) {
-    if (!g_view.empty()) g_groups.push_back({"", "", 0, static_cast<int>(g_view.size())});
+    if (!g_view.empty()) { g_groups.push_back({"", "", 0, static_cast<int>(g_view.size())}); leads.push_back({}); }
   } else {
     std::string last = "\x01";
     for (int i = 0; i < static_cast<int>(g_view.size()); i++) {
       std::string k = groupKey(g_view[i], mode);
       if (k != last || g_groups.empty()) {
-        g_groups.push_back({groupTitle(g_view[i], mode), "", i, 0});
+        std::string lead;
+        g_groups.push_back({groupTitle(g_view[i], mode, lead), "", i, 0});
+        leads.push_back(lead);
         last = k;
       }
       g_groups.back().count++;
     }
   }
-  for (auto& g : g_groups) {
+  for (size_t gi = 0; gi < g_groups.size(); gi++) {
+    auto& g = g_groups[gi];
     int v = 0;
     for (int i = g.start; i < g.start + g.count; i++) v += g_view[i]->isVideo();
     int p = g.count - v;
     if (v && p) g.sub = plural(p, "photo", "photos") + ", " + plural(v, "video", "videos");
     else if (v) g.sub = plural(v, "video", "videos");
     else g.sub = plural(p, "photo", "photos");
+    if (!leads[gi].empty()) g.sub = leads[gi] + "  \xC2\xB7  " + g.sub;
   }
 }
 
@@ -338,6 +466,40 @@ static int64_t g_layoutViewStamp = -1;
 static int64_t g_viewStamp = 0;
 static float g_scroll = 0, g_scrollTarget = 0;
 static double g_scrolledAt = 0;
+
+// Navigation within a Photos library.
+static float g_bScroll = 0, g_bScrollT = 0;
+static void showFilter(int f, const std::string& arg = {}) {
+  g_filter = f;
+  g_filterArg = arg;
+  g_browse = g_browseBack = BR_NONE;
+  g_viewDirty = true;
+  g_scrollTarget = 0;
+}
+static void showBrowse(int b) {
+  if (g_browse != b) { g_bScroll = g_bScrollT = 0; g_search.set(""); }
+  g_browse = b;
+  g_browseBack = BR_NONE;
+}
+static void openCollection(int c, bool person) {
+  if (g_browse != BR_NONE) g_search.set("");
+  g_browseBack = g_browse;
+  g_browse = BR_NONE;
+  g_filter = person ? FL_PPERSON : FL_COLLECTION;
+  g_coll = c;
+  rebuildMembership();
+  g_viewDirty = true;
+  g_scrollTarget = 0;
+}
+static void goBack() {
+  if (g_browseBack != BR_NONE) {
+    g_browse = g_browseBack;
+    g_browseBack = BR_NONE;
+    g_filter = FL_ALL;
+    g_viewDirty = true;
+  }
+}
+
 constexpr float kGap = 3, kPad = 18, kHeaderH = 50;
 
 static void layoutGrid(float width, float cell) {
@@ -502,6 +664,12 @@ static void openSource(const SourceEntry& e) {
   g_scroll = g_scrollTarget = 0;
   g_focus = g_anchor = -1;
   g_filter = FL_ALL;
+  g_browse = g_browseBack = BR_NONE;
+  g_coll = -1;
+  g_member.clear();
+  g_memberOf = nullptr;
+  g_crops.clear();
+  g_cropWanted.clear();
   g_openError.clear();
   g_currentId = e.id;
   g_openingName = e.name;
@@ -519,6 +687,22 @@ static void openSource(const SourceEntry& e) {
     g_lib = std::make_unique<Library>(openMac(e.mac));
     g_lib->refresh();
     g_opening = false;
+    return;
+  }
+  if (e.kind == SourceEntry::Iphone) {
+    IosDevice d = e.ios;
+    background([d, id] {
+      std::string err;
+      auto src = openIphone(d, err);
+      onUi([src, err, id] {
+        if (g_currentId != id) return;
+        g_opening = false;
+        if (!src) { g_openError = err; return; }
+        g_lib = std::make_unique<Library>(src);
+        g_lib->refresh();
+        g_viewDirty = true;
+      });
+    });
     return;
   }
   DeviceInfo d = e.dev;
@@ -547,6 +731,13 @@ static void addRecentFolder(const std::wstring& f) {
 
 static void scanDevices() {
   background([] {
+    std::vector<IosDevice> phones = iosDevices();
+    for (auto& p : phones) {
+      // Its name, for the sidebar (a quick lockdown question; pairing not needed for this).
+      IosSession s;
+      std::string err;
+      if (s.open(p, err)) p.name = s.device().name;
+    }
     auto all = listDevices();
     std::vector<DeviceInfo> keep;
     for (auto& d : all) {
@@ -556,22 +747,27 @@ static void scanDevices() {
       if (d.name.size() == 3 && d.name[1] == ':') continue;
       keep.push_back(d);
     }
-    onUi([keep] {
+    onUi([keep, phones] {
       bool hadCurrent = false;
       for (auto& d : g_devices)
         if ("pnp:" + utf8(d.pnpId) == g_currentId) hadCurrent = true;
+      for (auto& d : g_iphones)
+        if ("ios:" + d.udid == g_currentId) hadCurrent = true;
       g_devices = keep;
+      g_iphones = phones;
       rebuildSources();
       bool stillThere = false;
       for (auto& d : g_devices)
         if ("pnp:" + utf8(d.pnpId) == g_currentId) stillThere = true;
+      for (auto& d : g_iphones)
+        if ("ios:" + d.udid == g_currentId) stillThere = true;
       if (hadCurrent && !stillThere) {
         // The phone went away: keep what was cached on screen; reads will fail gracefully.
         toast("The phone was disconnected.");
       }
       // A phone just plugged in, and nothing else open (or it was last used): open it.
       for (auto& e : g_sources) {
-        if (e.kind != SourceEntry::Device || !e.dev.apple) continue;
+        if (e.kind != SourceEntry::Iphone && (e.kind != SourceEntry::Device || !e.dev.apple)) continue;
         if (!g_lib && !g_opening) { openSource(e); break; }
       }
     });
@@ -659,7 +855,7 @@ static void openExport(std::vector<Item*> items) {
   g_exportDest = S.exportDir;
   if (g_exportDest.empty()) {
     PWSTR p = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Pictures, 0, nullptr, &p))) g_exportDest = std::wstring(p) + L"\\Camera Roll";
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Pictures, 0, nullptr, &p))) g_exportDest = std::wstring(p) + L"\\Heirloom";
     CoTaskMemFree(p);
   }
   g_dialog = DLG_EXPORT;
@@ -720,13 +916,13 @@ static void drawSidebar() {
   float y = 16 - g_sideScroll;
   pushClip(side);
   // app mark
-  text(x + 8, y, F_H2, col(pal::ink), "Camera Roll");
+  text(x + 8, y, F_H2, col(pal::ink), "Heirloom");
   y += 40;
 
   sectionLabel(x + 8, y, "Sources");
   y += 24;
   for (auto& e : g_sources) {
-    wchar_t g = e.kind == SourceEntry::Device ? ic::phone : e.kind == SourceEntry::Mac ? ic::pc : ic::folder;
+    wchar_t g = e.kind == SourceEntry::Device || e.kind == SourceEntry::Iphone ? ic::phone : e.kind == SourceEntry::Mac ? ic::pc : ic::folder;
     bool sel = e.id == g_currentId;
     std::string right;
     if (sel && g_lib && g_lib->listing) right = "\xE2\x80\xA6";
@@ -735,7 +931,7 @@ static void drawSidebar() {
       if (e.kind == SourceEntry::Folder && !e.present) toast("That folder is not there any more.");
       else openSource(e);
     }
-    if (rightClicked(r) && e.kind != SourceEntry::Device) {
+    if (rightClicked(r) && e.kind != SourceEntry::Device && e.kind != SourceEntry::Iphone) {
       g_menu = 3;
       g_menuAnchor = r;
       g_add.target = e.mac;
@@ -759,44 +955,78 @@ static void drawSidebar() {
   y += 48;
 
   if (g_lib) {
+    const PhotosModel* pm = photosNow();
+    auto filterRow = [&](int f) {
+      if (f != FL_ALL && g_counts[f] == 0) return;
+      bool sel = g_filter == f && g_browse == BR_NONE;
+      if (navRow({x, y, w, 32}, kFilterIcon[f], kFilterName[f], thousands(g_counts[f]), sel, false, 10)) showFilter(f);
+      y += 33;
+    };
+    auto section = [&](const char* name) {
+      y += 14;
+      sectionLabel(x + 8, y, name);
+      y += 24;
+    };
     sectionLabel(x + 8, y, "Library");
     y += 24;
-    for (int f = 0; f < FL_ALBUM; f++) {
-      if (f != FL_ALL && g_counts[f] == 0) continue;
-      if (navRow({x, y, w, 32}, kFilterIcon[f], kFilterName[f], thousands(g_counts[f]), g_filter == f, false, 10)) {
-        g_filter = f;
-        g_filterArg.clear();
-        g_viewDirty = true;
-        g_scrollTarget = 0;
-      }
-      y += 33;
-    }
-    if (!g_albums.empty()) {
-      y += 14;
-      sectionLabel(x + 8, y, "Albums");
-      y += 24;
-      for (auto& a : g_albums) {
-        if (navRow({x, y, w, 32}, ic::album, a.first, thousands(a.second), g_filter == FL_ALBUM && g_filterArg == a.first, false, 20)) {
-          g_filter = FL_ALBUM;
-          g_filterArg = a.first;
-          g_viewDirty = true;
-          g_scrollTarget = 0;
-        }
+    filterRow(FL_ALL);
+    filterRow(FL_FAVS);
+    if (!pm) filterRow(FL_PLACES);
+    if (pm) {
+      section("Collections");
+      int nMem = static_cast<int>(pm->of(PhotoCollection::Memory).size()), nTrip = static_cast<int>(pm->of(PhotoCollection::Trip).size());
+      int nPlace = static_cast<int>(pm->of(PhotoCollection::Place).size());
+      struct B { int b; wchar_t g; int n; } rows[] = {{BR_MEMORIES, ic::slideshow, nMem}, {BR_TRIPS, ic::airplane, nTrip},
+                                                      {BR_PEOPLE, ic::people, static_cast<int>(pm->people.size())}, {BR_PLACES, ic::pin, nPlace}};
+      for (auto& r : rows) {
+        if (!r.n) continue;
+        bool sel = g_browse == r.b || g_browseBack == r.b;
+        if (navRow({x, y, w, 32}, r.g, kBrowseName[r.b], thousands(r.n), sel, false, 40)) showBrowse(r.b);
         y += 33;
       }
     }
-    if (!g_people.empty()) {
-      y += 14;
-      sectionLabel(x + 8, y, "People");
-      y += 24;
-      for (auto& p : g_people) {
-        if (navRow({x, y, w, 32}, ic::person, p.first, thousands(p.second), g_filter == FL_PERSON && g_filterArg == p.first, false, 30)) {
-          g_filter = FL_PERSON;
-          g_filterArg = p.first;
-          g_viewDirty = true;
-          g_scrollTarget = 0;
+    section("Media types");
+    for (int f = FL_PHOTOS; f <= FL_EDITED; f++) filterRow(f);
+    if (pm) {
+      auto albumRows = [&](PhotoCollection::Kind k, const char* title, wchar_t glyph) {
+        auto list = pm->of(k);
+        if (list.empty()) return;
+        section(title);
+        for (int c : list) {
+          const PhotoCollection& col = pm->collections[c];
+          bool sel = g_filter == FL_COLLECTION && g_coll == c && g_browse == BR_NONE;
+          if (navRow({x, y, w, 32}, glyph, k == PhotoCollection::SharedAlbum ? col.title : pm->albumPath(c), thousands(col.assets.size()), sel, false,
+                     50 + c)) {
+            openCollection(c, false);
+            g_browseBack = BR_NONE;
+          }
+          y += 33;
         }
-        y += 33;
+      };
+      albumRows(PhotoCollection::Album, "Albums", ic::album);
+      albumRows(PhotoCollection::SharedAlbum, "Shared albums", ic::shared);
+      if (g_counts[FL_DUPLICATES] || g_counts[FL_HIDDEN] || g_counts[FL_DELETED]) {
+        section("Utilities");
+        filterRow(FL_DUPLICATES);
+        filterRow(FL_HIDDEN);
+        filterRow(FL_DELETED);
+      }
+    } else {
+      if (!g_albums.empty()) {
+        section("Albums");
+        for (auto& a : g_albums) {
+          if (navRow({x, y, w, 32}, ic::album, a.first, thousands(a.second), g_filter == FL_ALBUM && g_filterArg == a.first, false, 20))
+            showFilter(FL_ALBUM, a.first);
+          y += 33;
+        }
+      }
+      if (!g_people.empty()) {
+        section("People");
+        for (auto& p : g_people) {
+          if (navRow({x, y, w, 32}, ic::person, p.first, thousands(p.second), g_filter == FL_PERSON && g_filterArg == p.first, false, 30))
+            showFilter(FL_PERSON, p.first);
+          y += 33;
+        }
       }
     }
   }
@@ -812,10 +1042,34 @@ static void drawSidebar() {
 static void drawHeader(float x0, float w) {
   R hdr{x0, 0, w, kHeaderTop};
   std::string title = g_filter == FL_ALBUM || g_filter == FL_PERSON ? g_filterArg : kFilterName[g_filter];
-  if (!g_lib) title = g_opening ? g_openingName : "Camera Roll";
+  if (!g_lib) title = g_opening ? g_openingName : "Heirloom";
   std::string sub;
   if (g_lib) {
     sub = plural(static_cast<int64_t>(g_view.size()), "item", "items") + "  \xC2\xB7  " + g_lib->source->name;
+  }
+  const PhotosModel* pm = photosNow();
+  if (pm && g_filter == FL_COLLECTION && g_coll >= 0 && g_coll < static_cast<int>(pm->collections.size())) {
+    const PhotoCollection& c = pm->collections[g_coll];
+    title = c.kind == PhotoCollection::Album ? pm->albumPath(g_coll) : c.title;
+    std::string when = dateRange(c.start, c.end);
+    if (c.kind == PhotoCollection::Place && !c.sub.empty()) when = c.sub;
+    else if (!c.sub.empty() && c.kind != PhotoCollection::Trip) when = c.sub;
+    sub = (when.empty() ? "" : when + "  \xC2\xB7  ") + plural(static_cast<int64_t>(g_view.size()), "item", "items");
+  }
+  if (pm && g_filter == FL_PPERSON && g_coll >= 0 && g_coll < static_cast<int>(pm->people.size())) {
+    const PhotoPerson& p = pm->people[g_coll];
+    title = !p.name.empty() ? p.name : p.kind == 1 ? "Dog" : p.kind == 2 ? "Cat" : "Unnamed person";
+    sub = plural(static_cast<int64_t>(g_view.size()), "item", "items");
+  }
+  bool browsing = g_lib && g_browse != BR_NONE;
+  if (browsing) {
+    title = kBrowseName[g_browse];
+    sub = g_lib->source->name;
+  }
+  float titleX = x0 + 24;
+  if (g_lib && !browsing && g_browseBack != BR_NONE) {
+    if (iconButton({x0 + 14, 16, 34, 34}, ic::back, std::string("Back to ") + kBrowseName[g_browseBack] + " (Esc)", false, 14)) goBack();
+    titleX = x0 + 56;
   }
   float right = hdr.r() - 16;
   // details toggle
@@ -825,6 +1079,21 @@ static void drawHeader(float x0, float w) {
     saveSettings();
   }
   right = det.x - 10;
+  if (browsing) {
+    R seg{right - 4 * 34, 17, 4 * 34, 30};
+    int s2 = segmented(seg, {"S", "M", "L", "XL"}, S.size);
+    if (s2 >= 0 && s2 != S.size) { S.size = s2; saveSettings(); }
+    right = seg.x - 10;
+    float searchW = std::clamp(right - x0 - 260, 140.f, 300.f);
+    R sr{right - searchW, 16, searchW, 32};
+    textField(g_search, sr, "Search " + lower(kBrowseName[g_browse]), ic::search);
+    if (g_search.focused && keyPressed(VK_ESCAPE)) { if (g_search.w.empty()) g_search.focused = false; g_search.set(""); }
+    if (g_search.focused && keyPressed(VK_RETURN)) g_search.focused = false;
+    float tw = sr.x - 16 - titleX;
+    text(titleX, 10, F_TITLE, col(pal::ink), fit(F_TITLE, title, tw));
+    text(titleX + 1, 41, F_SMALL, col(pal::ink3), fit(F_SMALL, sub, tw));
+    return;
+  }
   // sizes
   R seg{right - 4 * 34, 17, 4 * 34, 30};
   int s = segmented(seg, {"S", "M", "L", "XL"}, S.size);
@@ -832,9 +1101,9 @@ static void drawHeader(float x0, float w) {
   if (hover(seg)) tooltip("Thumbnail size (Ctrl + wheel)");
   right = seg.x - 10;
   // group
-  static const char* groups[] = {"Month", "Day", "Year", "Folder", "None"};
+  static const char* groups[] = {"Month", "Day", "Year", "Folder", "None", "Moment"};
   static const char* sorts[] = {"Newest first", "Oldest first", "Name", "Largest first"};
-  std::string gl = std::string("Group: ") + groups[S.group];
+  std::string gl = std::string("Group: ") + groups[pm ? S.groupPhotos : S.group];
   float gw = textW(F_SUB, gl) + 40;
   R gb{right - gw, 17, gw, 30};
   if (button(gb, "", B_PLAIN)) { g_menu = g_menu == 2 ? 0 : 2; g_menuAnchor = gb; }
@@ -863,9 +1132,9 @@ static void drawHeader(float x0, float w) {
   }
   if (g_search.focused && keyPressed(VK_RETURN)) g_search.focused = false;
   right = sr.x - 16;
-  float tw = right - (x0 + 24);
-  text(x0 + 24, 10, F_TITLE, col(pal::ink), fit(F_TITLE, title, tw));
-  if (!sub.empty()) text(x0 + 25, 41, F_SMALL, col(pal::ink3), fit(F_SMALL, sub, tw));
+  float tw = right - titleX;
+  text(titleX, 10, F_TITLE, col(pal::ink), fit(F_TITLE, title, tw));
+  if (!sub.empty()) text(titleX + 1, 41, F_SMALL, col(pal::ink3), fit(F_SMALL, sub, tw));
 }
 
 static R tileRect(int index) {
@@ -924,6 +1193,164 @@ static void drawBadge(float x, float y, const std::string& s, wchar_t glyph) {
   text(b.r() - 7, b.cy() - lineH(F_SMALL) / 2, F_SMALL, col(0xFFFFFF), s, 2);
 }
 
+// ---- Photos library pages: memories, trips, people and pets, places --------------------------------------------
+
+/** The square around a face, a little wider than the face, in 0..1 of the photo. */
+static void faceSquare(const PhotoFace& f, const Meta& m, float& x, float& y, float& w, float& h) {
+  float W = static_cast<float>(std::max(1, m.width)), H = static_cast<float>(std::max(1, m.height));
+  float side = std::max(f.w * W, f.h * H) * (f.pet ? 1.25f : 1.9f);
+  w = side / W;
+  h = side / H;
+  x = f.x + f.w / 2 - w / 2;
+  y = f.y + f.h / 2 - h / 2;
+  // Keep it inside the photo where possible.
+  x = std::clamp(x, std::min(0.f, 1 - w), std::max(0.f, 1 - w));
+  y = std::clamp(y, std::min(0.f, 1 - h), std::max(0.f, 1 - h));
+}
+
+/** A person's face in a circle (a sharp crop when it has arrived, the thumbnail meanwhile). */
+static void drawFace(const PhotosModel& pm, int person, const R& r, float opacity = 1.f) {
+  const PhotoPerson& p = pm.people[person];
+  const PhotoFace* f = p.keyFace >= 0 ? &pm.faces[p.keyFace] : nullptr;
+  Item* it = f ? itemOfAsset(f->asset) : nullptr;
+  std::string key = "face:" + p.uuid + ":" + std::to_string(p.keyFace);
+  auto c = g_crops.find(key);
+  if (c != g_crops.end() && c->second) {
+    imageCover(c->second.Get(), r, r.w / 2, opacity);
+    return;
+  }
+  float x = 0, y = 0, w = 1, h = 1;
+  if (f && it && it->meta) faceSquare(*f, *it->meta, x, y, w, h);
+  ID2D1Bitmap* bmp = it ? thumbOf(it) : nullptr;
+  if (bmp) imageRegion(bmp, x, y, w, h, r, r.w / 2, opacity);
+  else {
+    circle(r.cx(), r.cy(), r.w / 2, col(pal::surface3, opacity));
+    icon(r.cx(), r.cy(), p.kind ? ic::heart : ic::person, r.w * 0.3f, col(pal::ink3, opacity));
+  }
+  if (it && f && !g_cropWanted.count(key)) {
+    g_cropWanted.insert(key);
+    g_lib->wantCrop(it, x, y, w, h, static_cast<int>(std::ceil(std::max(r.w, 160.f) * G.scale)), key);
+  }
+}
+
+static void drawBrowser() {
+  R g = g_gridR;
+  const PhotosModel* pm = photosNow();
+  if (!pm) {
+    spinner(g.cx(), g.cy() - 30, 14, col(pal::accent));
+    text(g.cx(), g.cy(), F_BODY, col(pal::ink2), "Reading the Photos library\xE2\x80\xA6", 1);
+    return;
+  }
+  bool people = g_browse == BR_PEOPLE;
+  struct Card { int idx; std::string title, sub; int key; int count; bool fav; };
+  std::vector<Card> cards;
+  std::vector<std::string> terms;
+  for (auto& t : split(lower(trim(g_search.value())), ' '))
+    if (!t.empty()) terms.push_back(t);
+  auto add = [&](Card c) {
+    std::string hay = lower(c.title + " " + c.sub);
+    for (auto& t : terms)
+      if (hay.find(t) == std::string::npos) return;
+    cards.push_back(std::move(c));
+  };
+  if (people) {
+    for (int i = 0; i < static_cast<int>(pm->people.size()); i++) {
+      const PhotoPerson& p = pm->people[i];
+      std::string name = !p.name.empty() ? p.name : p.kind == 1 ? "Dog" : p.kind == 2 ? "Cat" : "Unnamed";
+      add({i, name, plural(static_cast<int64_t>(p.assets.size()), "item", "items"), -1, static_cast<int>(p.assets.size()), p.favorite});
+    }
+  } else {
+    auto kind = g_browse == BR_MEMORIES ? PhotoCollection::Memory : g_browse == BR_TRIPS ? PhotoCollection::Trip : PhotoCollection::Place;
+    for (int c : pm->of(kind)) {
+      const PhotoCollection& col = pm->collections[c];
+      std::string sub = kind == PhotoCollection::Place ? col.sub : !col.sub.empty() && kind == PhotoCollection::Memory ? col.sub : dateRange(col.start, col.end);
+      add({c, col.title.empty() ? dateRange(col.start, col.end) : col.title, sub, col.key, static_cast<int>(col.assets.size()), col.favorite});
+    }
+  }
+
+  static const float kCard[] = {170, 220, 290, 380}, kPerson[] = {104, 132, 168, 220};
+  float target = (people ? kPerson : kCard)[S.size];
+  float gap = people ? 22.f : 14.f;
+  float avail = g.w - kPad * 2;
+  int cols = std::max(1, static_cast<int>((avail + gap) / (target + gap)));
+  float cw = (avail - (cols - 1) * gap) / cols;
+  float imgH = people ? cw : cw * 0.72f;
+  float cardH = imgH + (people ? 54.f : 0.f);
+  int rows = (static_cast<int>(cards.size()) + cols - 1) / cols;
+  float contentH = 18 + rows * (cardH + gap) + 30;
+  bool over = hover(g);
+  if (over && in.wheel != 0) {
+    g_bScrollT -= in.wheel * std::max(120.f, cardH * 0.8f);
+    in.wheel = 0;
+  }
+  float maxScroll = std::max(0.f, contentH - g.h);
+  g_bScrollT = std::clamp(g_bScrollT, 0.f, maxScroll);
+  g_bScroll = std::clamp(anim(hid("browse-scroll"), g_bScrollT, 16.f, 0.3f), 0.f, std::max(maxScroll, 0.f));
+
+  pushClip(g);
+  if (cards.empty()) {
+    text(g.cx(), g.cy() - 10, F_BODY, col(pal::ink2), terms.empty() ? std::string("Nothing here yet.") : "No matches.", 1);
+  }
+  std::vector<std::pair<Item*, int>> want;
+  int edge = std::min(420, static_cast<int>(std::ceil(cw * G.scale / 32.f) * 32));
+  for (int i = 0; i < static_cast<int>(cards.size()); i++) {
+    int row = i / cols, c = i % cols;
+    float y = g.y + 18 + row * (cardH + gap) - g_bScroll;
+    if (y > g.b() + cardH || y + cardH < g.y - cardH) continue;
+    bool visible = y < g.b() && y + cardH > g.y;
+    const Card& cd = cards[i];
+    R img{g.x + kPad + c * (cw + gap), y, cw, imgH};
+    R whole{img.x, img.y, img.w, cardH};
+    bool hv = visible && hover(whole);
+    float h = anim(hid("card", static_cast<uint64_t>(cd.idx) * 8 + g_browse), hv ? 1.f : 0.f, 18.f);
+    if (people) {
+      R circ = img.inset(4 * (1 - h));
+      if (h > 0.01f) circle(circ.cx(), circ.cy(), circ.w / 2 + 3, col(pal::accent, 0.85f * h));
+      drawFace(*pm, cd.idx, circ);
+      const PhotoPerson& p = pm->people[cd.idx];
+      const PhotoFace* f = p.keyFace >= 0 ? &pm->faces[p.keyFace] : nullptr;
+      if (Item* it = f ? itemOfAsset(f->asset) : nullptr)
+        if (visible && (!thumbOf(it) || it->thumbEdge < 200)) want.push_back({it, 420});
+      float ty = img.b() + 10;
+      text(img.cx(), ty, F_BOLD, col(pal::ink), fit(F_BOLD, cd.title, cw), 1);
+      text(img.cx(), ty + 22, F_SMALL, col(pal::ink3), cd.sub, 1);
+      if (cd.fav) icon(circ.r() - 12, circ.y + 12, ic::heartFill, 12, col(0xFFFFFF));
+    } else {
+      Item* it = itemOfAsset(cd.key);
+      ID2D1Bitmap* bmp = it ? thumbOf(it) : nullptr;
+      if (visible && h > 0.01f) shadow(img, 12, 14, 0.5f * h);
+      rfill(img, 12, col(pal::surface2));
+      if (bmp) {
+        float a = std::clamp(static_cast<float>((now() - it->thumbAt) / 0.22), 0.f, 1.f);
+        if (a < 1) keepAnimating();
+        imageCover(bmp, img, 12, a);
+      }
+      if (it && visible && (!bmp || it->thumbEdge < edge * 0.8f)) want.push_back({it, edge});
+      // Words over the photo, on a soft shade.
+      R shade{img.x, img.y + img.h * 0.45f, img.w, img.h * 0.55f};
+      pushClip(img);
+      vgrad(shade, col(0x000000, 0), col(0x000000, 0.72f));
+      popClip();
+      if (h > 0.01f) rfill(img, 12, col(0xFFFFFF, 0.06f * h));
+      float pad = 14;
+      float lh = lineH(F_SMALL);
+      text(img.x + pad, img.b() - pad - lh, F_SMALL, col(0xFFFFFF, 0.78f),
+           fit(F_SMALL, cd.sub + (cd.sub.empty() ? "" : "  \xC2\xB7  ") + thousands(cd.count), img.w - pad * 2));
+      int tf = cw >= 240 ? F_H2 : F_BOLD;
+      text(img.x + pad, img.b() - pad - lh - lineH(tf) - 2, tf, col(0xFFFFFF), fit(tf, cd.title, img.w - pad * 2));
+      if (cd.fav) icon(img.r() - 18, img.y + 18, ic::heartFill, 13, col(0xFFFFFF));
+    }
+    if (hv) cursor(IDC_HAND);
+    if (visible && clicked(whole)) openCollection(cd.idx, people);
+  }
+  static std::vector<std::pair<Item*, int>> lastWant;
+  if (want != lastWant) {
+    g_lib->wantThumbs(want);
+    lastWant = want;
+  }
+  popClip();
+}
+
 static void drawGrid() {
   R g = g_gridR;
   fill(g, col(pal::bg, G.mica ? 0.94f : 1.f));
@@ -959,6 +1386,19 @@ static void drawGrid() {
         });
       }
     }
+    return;
+  }
+  if (g_browse != BR_NONE) {
+    drawBrowser();
+    return;
+  }
+  if (g_view.empty() && g_lib->listing) {
+    // First listing of a big library: say what is happening.
+    std::string st = g_lib->source->status();
+    spinner(g.cx(), g.cy() - 40, 14, col(pal::accent));
+    text(g.cx(), g.cy() - 6, F_H2, col(pal::ink), st.empty() ? std::string("Listingâ¦") : st, 1);
+    if (g_lib->source->kind == Source::Kind::Device)
+      text(g.cx(), g.cy() + 24, F_BODY, col(pal::ink2), "The first time takes a minute; after that it opens in seconds.", 1);
     return;
   }
 
@@ -1277,6 +1717,77 @@ static std::string mapUrl(const Meta& m) {
   return fmt("https://www.openstreetmap.org/?mlat=%.6f&mlon=%.6f#map=16/%.6f/%.6f", m.lat, m.lon, m.lat, m.lon);
 }
 
+static void closeViewer();
+/** A row that opens something (a person, a trip, an album) when clicked. */
+static bool linkRow(float x, float& y, float w, wchar_t glyph, const std::string& main, const std::string& sub = {}) {
+  float h = sub.empty() ? 28.f : 44.f;
+  R r{x - 6, y - 4, w + 12, h};
+  bool hv = hover(r);
+  if (hv) { rfill(r, 6, col(0xFFFFFF, 0.05f)); cursor(IDC_HAND); }
+  icon(x + 9, y + 10, glyph, 14, col(hv ? pal::accent : pal::ink3));
+  text(x + 30, y, F_BODY, col(pal::ink), fit(F_BODY, main, w - 40));
+  if (!sub.empty()) text(x + 30, y + 20, F_SMALL, col(pal::ink3), fit(F_SMALL, sub, w - 40));
+  if (hv) icon(x + w - 6, y + 10, ic::chevronRight, 10, col(pal::ink3));
+  y += h;
+  return clicked(r);
+}
+/** What the Photos library says about the photo: people, place, moment, trip, memories, albums, labels. */
+static void photosDetails(Item* it, float x, float& y, float w) {
+  const PhotosModel* pm = photosNow();
+  const PhotoAsset* a = assetOf(it);
+  if (!pm || !a) return;
+  int open = -1;
+  bool openPerson = false;
+  if (!a->people.empty()) {
+    // Faces, as small circles with names.
+    float fx = x;
+    for (int p : a->people) {
+      const PhotoPerson& pp = pm->people[p];
+      std::string n = !pp.name.empty() ? pp.name : pp.kind == 1 ? "Dog" : pp.kind == 2 ? "Cat" : "Unnamed";
+      float cw = std::max(56.f, std::min(90.f, textW(F_SMALL, n) + 8));
+      if (fx + cw > x + w) { fx = x; y += 78; }
+      R c{fx + cw / 2 - 22, y, 44, 44};
+      R hit{fx, y, cw, 70};
+      bool hv = hover(hit);
+      if (hv) { ring(c.cx(), c.cy(), 24, col(pal::accent), 2); cursor(IDC_HAND); }
+      drawFace(*pm, p, c);
+      text(fx + cw / 2, y + 50, F_SMALL, col(hv ? pal::ink : pal::ink2), fit(F_SMALL, n, cw), 1);
+      if (clicked(hit)) { open = p; openPerson = true; }
+      fx += cw + 4;
+    }
+    y += 80;
+  }
+  if (a->moment >= 0) {
+    const PhotoCollection& m = pm->collections[a->moment];
+    if (linkRow(x, y, w, ic::calendar, m.title.empty() ? dateRange(m.start, m.end) : m.title,
+                (m.title.empty() ? "" : dateRange(m.start, m.end) + "  \xC2\xB7  ") + plural(static_cast<int64_t>(m.assets.size()), "item", "items")))
+      open = a->moment;
+  }
+  if (a->trip >= 0) {
+    const PhotoCollection& t = pm->collections[a->trip];
+    if (linkRow(x, y, w, ic::airplane, t.title, "Trip  \xC2\xB7  " + dateRange(t.start, t.end))) open = a->trip;
+  }
+  for (int c : a->in) {
+    const PhotoCollection& m = pm->collections[c];
+    wchar_t g = m.kind == PhotoCollection::Memory ? ic::slideshow : m.kind == PhotoCollection::SharedAlbum ? ic::shared : ic::album;
+    const char* what = m.kind == PhotoCollection::Memory ? "Memory" : m.kind == PhotoCollection::SharedAlbum ? "Shared album" : "Album";
+    std::string title = m.kind == PhotoCollection::Album ? pm->albumPath(c) : m.title;
+    if (linkRow(x, y, w, g, title, std::string(what) + "  \xC2\xB7  " + plural(static_cast<int64_t>(m.assets.size()), "item", "items"))) open = c;
+  }
+  const Meta* m = it->meta.get();
+  if (m && !m->labels.empty()) {
+    icon(x + 9, y + 10, ic::eye, 14, col(pal::ink3));
+    y += para({x + 30, y, w - 30, 200}, F_BODY, col(pal::ink), m->labels) + 8;
+  }
+  if (m && !m->importedBy.empty() && lower(m->importedBy) != "camera") kvRow(x, y, w, ic::app, "Saved from " + m->importedBy);
+  if (open >= 0) {
+    if (V.open) closeViewer();
+    g_browse = BR_NONE;
+    openCollection(open, openPerson);
+    g_browseBack = BR_NONE;
+  }
+}
+
 static void itemDetails(Item* it, float x, float& y, float w, bool withPreview) {
   const Meta* m = it->meta.get();
   if (withPreview) {
@@ -1300,12 +1811,17 @@ static void itemDetails(Item* it, float x, float& y, float w, bool withPreview) 
     text(x, y, F_BODY, col(pal::ink2), fmt("%s %d %s %d, %02d:%02d", dayName(c.wday), c.d, monthName(c.mo), c.y, c.h, c.mi));
     y += 26;
   }
+  if (m && !m->place.empty()) {
+    icon(x + 9, y + 10, ic::pin, 14, col(pal::ink3));
+    y += para({x + 30, y, w - 30, 120}, F_BODY, col(pal::ink), m->place) + 6;
+  }
   float cx = x;
   for (auto& t : it->tagWords()) {
     if (cx + textW(F_SMALL, t) + 24 > x + w) { cx = x; y += 28; }
     chip(cx, y, t, t == "Live" || t == "Edited" ? col(pal::accent) : col(pal::signal));
   }
   y += 36;
+  photosDetails(it, x, y, w);
   if (m && !m->title.empty()) kvRow(x, y, w, ic::tag, m->title);
   if (m && !m->caption.empty()) kvRow(x, y, w, ic::edit, m->caption);
   std::string dims;
@@ -1336,12 +1852,13 @@ static void itemDetails(Item* it, float x, float& y, float w, bool withPreview) 
     if (clicked(link)) request(RQ_SHELL_OPEN, wide(mapUrl(*m)));
     y += 30;
   }
-  if (m && !m->people.empty()) {
+  bool fromPhotos = assetOf(it) != nullptr;
+  if (m && !m->people.empty() && !fromPhotos) {
     std::string p;
     for (auto& s : m->people) p += (p.empty() ? "" : ", ") + s;
     kvRow(x, y, w, ic::people, p);
   }
-  if (m && !m->albums.empty()) {
+  if (m && !m->albums.empty() && !fromPhotos) {
     std::string p;
     for (auto& s : m->albums) p += (p.empty() ? "" : ", ") + s;
     kvRow(x, y, w, ic::album, p);
@@ -1427,7 +1944,11 @@ static void drawStatus(const R& r) {
           bytesText(g_export->fileBytes) + "  \xC2\xB7  " + cur;
     frac = g_export->fileBytes ? float(double(g_export->bytes) / double(g_export->fileBytes)) : -1;
   } else if (g_lib) {
-    if (g_lib->listing) {
+    std::string st = g_lib->listing ? g_lib->source->status() : std::string();
+    if (!st.empty()) {
+      msg = st;
+      frac = -1;
+    } else if (g_lib->listing) {
       msg = g_lib->listedOnce || !g_lib->shown.empty() ? "Checking for changes\xE2\x80\xA6 " + thousands(g_lib->listedCount)
                                                        : "Listing\xE2\x80\xA6 " + thousands(g_lib->listedCount);
       frac = -1;
@@ -1902,7 +2423,7 @@ static void drawAddMacDialog() {
   text(x, y, F_TITLE, col(pal::ink), "Add a Mac");
   y += 40;
   y += para({x, y, w, 100}, F_BODY, col(pal::ink2),
-            "Camera Roll reads the Mac's Photos library over the network with Remote Login (SSH). Nothing is installed on the Mac.");
+            "Heirloom reads the Mac's Photos library over the network with Remote Login (SSH). Nothing is installed on the Mac.");
   y += 14;
   if (g_add.stage == 0 || g_add.stage == 4) {
     sectionLabel(x, y, "On your network");
@@ -1983,7 +2504,7 @@ static void drawAddMacDialog() {
   } else if (g_add.stage == 2) {
     y += para({x, y, w, 100}, F_BODY, col(pal::ink),
               "Enter the password for " + g_add.target.user + " on " + (g_add.target.name.empty() ? g_add.target.host : g_add.target.name) +
-                  " once. Camera Roll uses it only to add this PC's key to the Mac, and never stores it.");
+                  " once. Heirloom uses it only to add this PC's key to the Mac, and never stores it.");
     y += 16;
     textField(g_add.password, {x, y, 320, 34}, "Mac password", ic::lock);
     y += 46;
@@ -2029,6 +2550,8 @@ static void handleEvents() {
     // New device: every bitmap is gone.
     g_texGen = g_deviceGen;
     dropAllTextures();
+    g_crops.clear();
+    g_cropWanted.clear();
     V.full.clear();
     V.fullOrder.clear();
     V.fullWanted.clear();
@@ -2083,13 +2606,17 @@ static void handleEvents() {
     }
   }
   for (auto& t : ev.tags) V.tags[t.item] = std::move(t.tags);
+  for (auto& c : ev.crops) {
+    if (c.px.empty()) continue;
+    g_crops[c.key] = upload(c.px);
+  }
   if (ev.changed) {
     g_viewDirty = true;
   }
 }
 
 static void gridKeys() {
-  if (g_view.empty() || g_search.focused) return;
+  if (g_browse != BR_NONE || g_view.empty() || g_search.focused) return;
   int n = static_cast<int>(g_view.size());
   int cur = g_focus < 0 ? -1 : g_focus;
   bool sh = in.shift;
@@ -2103,7 +2630,11 @@ static void gridKeys() {
   if (keyPressed(VK_HOME)) moveFocus(0, sh);
   if (keyPressed(VK_END)) moveFocus(n - 1, sh);
   if ((keyPressed(VK_RETURN) || keyPressed(VK_SPACE)) && g_focus >= 0) openViewer(g_focus);
-  if (keyPressed(VK_ESCAPE)) clearSelection();
+  if (keyPressed(VK_ESCAPE)) {
+    if (selectedCount() == 0 && g_browseBack != BR_NONE) goBack();
+    else clearSelection();
+  }
+  if (keyPressed(VK_BACK) && g_browseBack != BR_NONE) goBack();
 }
 
 static void globalKeys() {
@@ -2202,8 +2733,18 @@ static void frame() {
       r = menu(g_menuAnchor, sorts, S.sort, 190);
       if (r >= 0) { S.sort = r; g_viewDirty = true; saveSettings(); }
     } else if (g_menu == 2) {
-      r = menu(g_menuAnchor, groups, S.group, 170);
-      if (r >= 0) { S.group = r; g_viewDirty = true; saveSettings(); }
+      if (photosNow()) {
+        // Photos libraries: moments first, as Photos shows them.
+        static const std::vector<std::string> pg = {"Moment", "Day", "Month", "Year", "None"};
+        static const int modes[] = {5, 1, 0, 2, 4};
+        int cur = 0;
+        for (int i = 0; i < 5; i++) if (modes[i] == S.groupPhotos) cur = i;
+        r = menu(g_menuAnchor, pg, cur, 170);
+        if (r >= 0) { S.groupPhotos = modes[r]; g_viewDirty = true; saveSettings(); }
+      } else {
+        r = menu(g_menuAnchor, groups, S.group, 170);
+        if (r >= 0) { S.group = r; g_viewDirty = true; saveSettings(); }
+      }
     } else if (g_menu == 3) {
       std::string id = g_add.message;
       r = menu(g_menuAnchor, {"Remove from the list"}, -1, 200);
@@ -2235,7 +2776,7 @@ static void renderThread() {
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
   videoStartup();
   if (!ui::init(g_hwnd)) {
-    MessageBoxW(g_hwnd, L"Could not start Direct3D / Direct2D.", L"Camera Roll", MB_ICONERROR);
+    MessageBoxW(g_hwnd, L"Could not start Direct3D / Direct2D.", L"Heirloom", MB_ICONERROR);
     PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
     return;
   }
@@ -2441,10 +2982,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
   wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
   if (!wc.hIcon) wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
   wc.hbrBackground = nullptr;
-  wc.lpszClassName = L"CameraRollWindow";
+  wc.lpszClassName = L"HeirloomWindow";
   RegisterClassExW(&wc);
   float s = GetDpiForSystem() / 96.f;
-  g_hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, wc.lpszClassName, L"Camera Roll", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
+  g_hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, wc.lpszClassName, L"Heirloom", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
                            CW_USEDEFAULT, static_cast<int>(1480 * s), static_cast<int>(940 * s), nullptr, nullptr, inst, nullptr);
   if (!g_hwnd) return 1;
   BOOL dark = TRUE;

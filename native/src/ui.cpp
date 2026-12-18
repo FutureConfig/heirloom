@@ -269,20 +269,21 @@ void popOpacity() {
   g_layerDepth--;
 }
 
-void imageCover(ID2D1Bitmap* bmp, const R& r, float rad, float opacity) {
-  if (!bmp || opacity <= 0 || r.w <= 0 || r.h <= 0) return;
+// CR_PLACEHOLDERS=1: grey boxes instead of photos, for checking layout without looking at anyone's pictures.
+static bool placeholders() {
+  static bool on = GetEnvironmentVariableW(L"CR_PLACEHOLDERS", nullptr, 0) > 0;
+  return on;
+}
+static bool placeholder(const R& r, float rad, float opacity) {
+  if (!placeholders()) return false;
+  if (rad > 0) rfill(r, rad, col(0x5A6478, opacity));
+  else fill(r, col(0x5A6478, opacity));
+  return true;
+}
+
+static void drawRegion(ID2D1Bitmap* bmp, D2D1_RECT_F src, const R& r, float rad, float opacity) {
+  if (placeholder(r, rad, opacity)) return;
   D2D1_SIZE_F s = bmp->GetSize();
-  if (s.width <= 0 || s.height <= 0) return;
-  // Crop the source to the destination's aspect ratio, centred.
-  float ra = r.w / r.h, sa = s.width / s.height;
-  D2D1_RECT_F src;
-  if (sa > ra) {
-    float w = s.height * ra;
-    src = D2D1::RectF((s.width - w) / 2, 0, (s.width + w) / 2, s.height);
-  } else {
-    float h = s.width / ra;
-    src = D2D1::RectF(0, (s.height - h) / 2, s.width, (s.height + h) / 2);
-  }
   float shrink = r.w * G.scale / ((src.right - src.left) * (bmp->GetPixelSize().width / std::max(1.f, s.width)));
   auto mode = shrink < 0.8f ? D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC : D2D1_INTERPOLATION_MODE_LINEAR;
   if (rad <= 0) {
@@ -303,7 +304,34 @@ void imageCover(ID2D1Bitmap* bmp, const R& r, float rad, float opacity) {
   G.dc->FillRoundedRectangle(D2D1::RoundedRect(r.d2d(), rad, rad), b.Get());
 }
 
+void imageCover(ID2D1Bitmap* bmp, const R& r, float rad, float opacity) {
+  if (!bmp || opacity <= 0 || r.w <= 0 || r.h <= 0) return;
+  D2D1_SIZE_F s = bmp->GetSize();
+  if (s.width <= 0 || s.height <= 0) return;
+  // Crop the source to the destination's aspect ratio, centred.
+  float ra = r.w / r.h, sa = s.width / s.height;
+  D2D1_RECT_F src;
+  if (sa > ra) {
+    float w = s.height * ra;
+    src = D2D1::RectF((s.width - w) / 2, 0, (s.width + w) / 2, s.height);
+  } else {
+    float h = s.width / ra;
+    src = D2D1::RectF(0, (s.height - h) / 2, s.width, (s.height + h) / 2);
+  }
+  drawRegion(bmp, src, r, rad, opacity);
+}
+
+void imageRegion(ID2D1Bitmap* bmp, float sx, float sy, float sw, float sh, const R& r, float rad, float opacity) {
+  if (!bmp || opacity <= 0 || r.w <= 0 || r.h <= 0 || sw <= 0 || sh <= 0) return;
+  D2D1_SIZE_F s = bmp->GetSize();
+  float x0 = std::clamp(sx, 0.f, 1.f), y0 = std::clamp(sy, 0.f, 1.f);
+  float x1 = std::clamp(sx + sw, 0.f, 1.f), y1 = std::clamp(sy + sh, 0.f, 1.f);
+  if (x1 <= x0 || y1 <= y0) return;
+  drawRegion(bmp, D2D1::RectF(x0 * s.width, y0 * s.height, x1 * s.width, y1 * s.height), r, rad, opacity);
+}
+
 void image(ID2D1Bitmap* bmp, const R& dest, float opacity, bool smooth) {
+  if (bmp && placeholder(dest, 0, opacity)) return;
   if (!bmp || opacity <= 0) return;
   D2D1_SIZE_U px = bmp->GetPixelSize();
   float shrink = dest.w * G.scale / std::max(1u, px.width);

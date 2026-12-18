@@ -1,5 +1,7 @@
 #include "library.h"
 
+#include "photos.h"
+
 #include <cmath>
 
 namespace cr {
@@ -28,6 +30,32 @@ void Item::refresh() {
   const Meta* m = meta.get();
   taken = m && m->taken ? m->taken : f.modified;
   uint32_t fl = 0;
+  if (m && (m->apple & AF_FROM_PHOTOS)) {
+    // Photos already decided what everything is.
+    uint32_t a = m->apple;
+    if (isVideo()) fl |= F_VIDEO;
+    if ((a & AF_LIVE) || live) fl |= F_LIVE;
+    if (a & AF_SELFIE) fl |= F_SELFIE;
+    if (a & AF_SCREENSHOT) fl |= F_SCREENSHOT;
+    if (a & AF_PANO) fl |= F_PANO;
+    if ((a & AF_EDITED) || !f.renderRef.empty()) fl |= F_EDITED;
+    if (a & AF_RAW) fl |= F_RAW;
+    if (a & AF_BURST) fl |= F_BURST;
+    if (m->hasLocation) fl |= F_LOCATION;
+    if (a & AF_FAVORITE) fl |= F_FAVORITE;
+    if (a & AF_PORTRAIT) fl |= F_PORTRAIT;
+    if (a & AF_SLOMO) fl |= F_SLOMO;
+    if (a & AF_TIMELAPSE) fl |= F_TIMELAPSE;
+    if (a & AF_SCREENREC) fl |= F_SCREENREC;
+    if (a & AF_SPATIAL) fl |= F_SPATIAL;
+    if (a & AF_DUPLICATE) fl |= F_DUPLICATE;
+    if (a & AF_HIDDEN) fl |= F_HIDDEN;
+    if (a & AF_TRASHED) fl |= F_TRASHED;
+    if (a & AF_SHARED) fl |= F_SHARED;
+    flags = fl;
+    searchDirty_ = true;
+    return;
+  }
   if (isVideo()) fl |= F_VIDEO;
   if (live) fl |= F_LIVE;
   if (m && icontains(m->lens, "front")) fl |= F_SELFIE;
@@ -60,6 +88,15 @@ std::vector<std::string> Item::tagWords() const {
   if (flags & F_BURST) t.push_back("Burst");
   if (flags & F_LOCATION) t.push_back("Location");
   if (flags & F_FAVORITE) t.push_back("Favourite");
+  if (flags & F_PORTRAIT) t.push_back("Portrait");
+  if (flags & F_SLOMO) t.push_back("Slo-mo");
+  if (flags & F_TIMELAPSE) t.push_back("Time-lapse");
+  if (flags & F_SCREENREC) t.push_back("Screen recording");
+  if (flags & F_SPATIAL) t.push_back("Spatial");
+  if (flags & F_DUPLICATE) t.push_back("Duplicate");
+  if (flags & F_HIDDEN) t.push_back("Hidden");
+  if (flags & F_TRASHED) t.push_back("Recently deleted");
+  if (flags & F_SHARED) t.push_back("Shared album");
   return t;
 }
 
@@ -79,6 +116,9 @@ const std::string& Item::searchText() {
       if (!x->empty()) s += " " + *x;
     for (auto& a : m->albums) s += " " + a;
     for (auto& p : m->people) s += " " + p;
+    if (!m->place.empty()) s += " " + m->place;
+    if (!m->importedBy.empty()) s += " " + m->importedBy;
+    if (!m->words.empty()) s += " " + m->words;
   }
   for (auto& t : tagWords()) s += " " + t;
   if (live) s += " " + live->f.name;
@@ -128,6 +168,9 @@ static std::shared_ptr<Meta> metaFromJson(const Json& j) {
   for (auto& a : j["Albums"].a) m->albums.push_back(a.str());
   for (auto& p : j["People"].a) m->people.push_back(p.str());
   m->favorite = j["Favorite"].boolean();
+  m->place = j["Place"].str();
+  m->apple = static_cast<uint32_t>(j["Apple"].i64());
+  m->importedBy = j["ImportedBy"].str();
   return m;
 }
 
@@ -158,6 +201,9 @@ static void metaToJson(JsonOut& o, const Meta& m) {
   if (!m.albums.empty()) { o.key("Albums").beginArr(); for (auto& a : m.albums) o.str(a); o.endArr(); }
   if (!m.people.empty()) { o.key("People").beginArr(); for (auto& p : m.people) o.str(p); o.endArr(); }
   if (m.favorite) o.kb("Favorite", true);
+  if (!m.place.empty()) o.kv("Place", m.place);
+  if (m.apple) o.ki("Apple", m.apple);
+  if (!m.importedBy.empty()) o.kv("ImportedBy", m.importedBy);
   o.endObj();
 }
 
@@ -355,7 +401,25 @@ void Library::addFiles(std::vector<SourceFile>&& files) {
     if (found != byPath.end()) {
       Item* it = found->second;
       it->gone = false;
+      it->f.asset = f.asset;
       bool changed = it->f.size != f.size;
+      if (f.meta && (f.meta->apple & AF_FROM_PHOTOS)) {
+        // The Photos database is the authority; keep only what reading the file added (altitude).
+        auto m = f.meta;
+        if (it->meta && it->meta->hasAltitude && !m->hasAltitude) {
+          auto merged = std::make_shared<Meta>(*m);
+          merged->hasAltitude = true;
+          merged->altitude = it->meta->altitude;
+          m = merged;
+        }
+        it->meta = m;
+        f.meta.reset();
+        it->f = f;
+        it->refresh();
+        dirty_ = true;
+        rearrange_ = true;
+        continue;
+      }
       // The source may know more now (Mac: the Photos library); keep what it says.
       if (f.meta && (!it->meta || !it->meta->complete || source->kind == Source::Kind::Mac)) {
         auto m = f.meta;
@@ -411,6 +475,7 @@ void Library::finishListing(bool ok, const std::string& err) {
     int gone = 0;
     for (auto& it : items) {
       bool g = !seen_.count(it->f.path);
+      if (g) it->f.asset = -1;
       if (g != it->gone) { it->gone = g; gone++; }
     }
     if (gone) { rearrange_ = true; dirty_ = true; }
@@ -421,6 +486,7 @@ void Library::finishListing(bool ok, const std::string& err) {
 
 bool Library::needsIndex(const Item* it) const {
   if (it->gone || it->liveParent) return false;
+  if (it->flags & F_SHARED) return false;  // shared albums can be large; their thumbnails come when shown
   if (it->kind != MediaKind::Photo && it->kind != MediaKind::Video) return false;
   if (!it->thumbOnDisk) return true;
   if (it->kind == MediaKind::Photo && (!it->meta || !it->meta->complete)) return true;
@@ -484,6 +550,61 @@ void Library::wantTags(Item* it) {
   urgent_.push_back(jobFor(JobType::Tags, it, 0));
   cv_.notify_all();
 }
+void Library::wantCrop(Item* it, float x, float y, float w, float h, int edge, const std::string& key) {
+  Job j = jobFor(JobType::Crop, it, edge);
+  j.crop[0] = x; j.crop[1] = y; j.crop[2] = w; j.crop[3] = h;
+  j.key = key;
+  std::lock_guard<std::mutex> lk(mu_);
+  urgent_.push_back(std::move(j));
+  cv_.notify_all();
+}
+
+void Library::doCrop(Job& j) {
+  Result r{Result::Crop};
+  r.key = j.key;
+  std::wstring cache = dir_ + L"\\faces\\" + wide(hash16(j.key)) + L".jpg";
+  Bytes b;
+  if (readFile(cache, b) && decodeImage(b.data(), b.size(), DecodeOpts{}, r.px)) {
+    post(std::move(r));
+    return;
+  }
+  // The displayed version (an edit if there is one), decoded just big enough for the crop.
+  const std::string& ref = j.f.renderRef;
+  r.ok = false;
+  if (readBytes(j.f, b, ref)) {
+    std::string ext = ref.empty() ? j.ext : extOf(ref);
+    DecodeOpts o;
+    if (needsExifRotation(ext)) {
+      MemSource ms(b.data(), b.size());
+      o.orientation = readMeta(ms, ext, false).orientation;
+    }
+    double W = j.meta && j.meta->width > 0 ? j.meta->width : 4032, H = j.meta && j.meta->height > 0 ? j.meta->height : 3024;
+    double wantW = j.edge / std::max(0.02, static_cast<double>(j.crop[2])), wantH = j.edge / std::max(0.02, static_cast<double>(j.crop[3]));
+    double scale = std::min(1.0, std::max(wantW / W, wantH / H));
+    o.longEdge = static_cast<int>(std::ceil(std::max(W, H) * scale));
+    Pixels full;
+    if (decodeImage(b.data(), b.size(), o, full)) {
+      int x0 = std::clamp(static_cast<int>(j.crop[0] * full.w), 0, full.w - 1);
+      int y0 = std::clamp(static_cast<int>(j.crop[1] * full.h), 0, full.h - 1);
+      int x1 = std::clamp(static_cast<int>(std::ceil((j.crop[0] + j.crop[2]) * full.w)), x0 + 1, full.w);
+      int y1 = std::clamp(static_cast<int>(std::ceil((j.crop[1] + j.crop[3]) * full.h)), y0 + 1, full.h);
+      Pixels c;
+      c.w = x1 - x0;
+      c.h = y1 - y0;
+      c.px.resize(static_cast<size_t>(c.w) * c.h * 4);
+      for (int y = 0; y < c.h; y++)
+        memcpy(&c.px[static_cast<size_t>(y) * c.w * 4], &full.px[(static_cast<size_t>(y0 + y) * full.w + x0) * 4], static_cast<size_t>(c.w) * 4);
+      if (std::min(c.w, c.h) > j.edge) c = scaled(c, j.edge);
+      Bytes jpg;
+      makeDirs(dir_ + L"\\faces");
+      if (encodeJpeg(c, 0.9f, jpg)) writeFileAtomic(cache, jpg.data(), jpg.size());
+      r.px = std::move(c);
+      r.ok = true;
+    }
+  }
+  post(std::move(r));
+}
+
 void Library::prefetch(Item* it) {
   if (!source->remote() || it->isVideo()) return;
   std::lock_guard<std::mutex> lk(mu_);
@@ -505,7 +626,11 @@ void Library::pump(Events& ev) {
   for (auto& r : in) {
     switch (r.kind) {
       case Result::Files:
-        if (r.gen == gen) addFiles(std::move(r.files));
+        if (r.gen == gen) {
+          // A Photos source lists everything in one batch, so the model and the indexes agree.
+          if (auto p = source->photos()) photos = p;
+          addFiles(std::move(r.files));
+        }
         break;
       case Result::ListDone:
         if (r.gen == gen) {
@@ -548,6 +673,9 @@ void Library::pump(Events& ev) {
         break;
       case Result::Tags:
         ev.tags.push_back({r.item, std::move(r.tags)});
+        break;
+      case Result::Crop:
+        ev.crops.push_back({r.key, std::move(r.px)});
         break;
       case Result::Done: {
         std::lock_guard<std::mutex> lk(mu_);
@@ -628,6 +756,9 @@ void Library::run(Job& j) {
     case JobType::Thumb:
     case JobType::Index:
       doThumb(j);
+      break;
+    case JobType::Crop:
+      doCrop(j);
       break;
     case JobType::Prefetch: {
       std::string key = j.f.renderRef.empty() ? j.f.path : j.f.renderRef;

@@ -5,6 +5,8 @@
 
 namespace cr {
 
+struct PhotosModel;
+
 enum class MediaKind { Photo, Video, Sidecar, Other };
 MediaKind kindOf(const std::string& ext);
 
@@ -19,6 +21,7 @@ struct SourceFile {
   bool editedRender = false;   // a rendered edit of another file in the group
   std::string thumbRef;        // a small preview the source keeps (Mac: a Photos derivative)
   std::string renderRef;       // the edited version to show (Mac: a Photos render)
+  int asset = -1;              // index into the source's PhotosModel (not saved)
 };
 
 class Source {
@@ -46,6 +49,10 @@ class Source {
   virtual bool alive() { return true; }
   /** Reads are slow enough that prefetching neighbours pays off. */
   virtual bool remote() const { return kind != Kind::Folder; }
+  /** What the source's Photos library knows (iPhone, Mac), once listed; SourceFile::asset indexes it. */
+  virtual std::shared_ptr<const PhotosModel> photos() { return nullptr; }
+  /** What a long listing is doing, for the status bar ("Reading the Photos library… 40%"). */
+  virtual std::string status() { return {}; }
 };
 
 // ---- folder ------------------------------------------------------------------------------

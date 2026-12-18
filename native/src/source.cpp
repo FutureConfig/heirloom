@@ -509,7 +509,7 @@ std::shared_ptr<Source> openDevice(const DeviceInfo& d, std::string& error) {
   ComPtr<IPortableDeviceValues> client;
   CoCreateInstance(CLSID_PortableDeviceValues, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&client));
   if (client) {
-    client->SetStringValue(WPD_CLIENT_NAME, L"Camera Roll");
+    client->SetStringValue(WPD_CLIENT_NAME, L"Heirloom");
     client->SetUnsignedIntegerValue(WPD_CLIENT_MAJOR_VERSION, 1);
     client->SetUnsignedIntegerValue(WPD_CLIENT_MINOR_VERSION, 0);
     client->SetUnsignedIntegerValue(WPD_CLIENT_REVISION, 0);

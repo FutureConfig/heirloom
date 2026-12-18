@@ -459,7 +459,11 @@ std::wstring appDir() {
     std::wstring d;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &p))) d = p;
     CoTaskMemFree(p);
-    d += L"\\CameraRoll";
+    std::wstring old = d + L"\\CameraRoll";
+    d += L"\\Heirloom";
+    // The app was called Camera Roll: keep its settings and caches (same drive, so this is a rename).
+    if (GetFileAttributesW(d.c_str()) == INVALID_FILE_ATTRIBUTES && GetFileAttributesW(old.c_str()) != INVALID_FILE_ATTRIBUTES)
+      MoveFileW(old.c_str(), d.c_str());
     CreateDirectoryW(d.c_str(), nullptr);
     return d;
   }();

@@ -1,9 +1,9 @@
 @echo off
-rem Builds native\build\CameraRoll.exe: one portable exe, static CRT, nothing to install.
+rem Builds native\build\Heirloom.exe: one portable exe, static CRT, nothing to install.
 rem Needs the MSVC C++ build tools (VS 2022 or later, or Build Tools) and a Windows SDK.
 rem   build.cmd          the app
 rem   build.cmd probe    also the crprobe.exe diagnostic
-rem   build.cmd dev      the app as CameraRoll-dev.exe (leaves a running CameraRoll.exe alone)
+rem   build.cmd dev      the app as Heirloom-dev.exe (leaves a running Heirloom.exe alone)
 setlocal
 cd /d "%~dp0"
 
@@ -28,17 +28,17 @@ exit /b 1
 if not exist build mkdir build
 if not exist build\obj mkdir build\obj
 set CFLAGS=/nologo /std:c++20 /utf-8 /EHsc /O2 /MT /W3 /MP /DUNICODE /D_UNICODE /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /Fobuild\obj\ /Fdbuild\obj\
-set CORE=src\util.cpp src\meta.cpp src\image.cpp src\source.cpp src\library.cpp src\mac.cpp src\exporter.cpp
+set CORE=src\util.cpp src\plist.cpp src\ios.cpp src\photos.cpp src\iphone.cpp src\meta.cpp src\image.cpp src\source.cpp src\library.cpp src\mac.cpp src\exporter.cpp
 set LIBS=ole32.lib oleaut32.lib uuid.lib propsys.lib PortableDeviceGuids.lib windowscodecs.lib shlwapi.lib shell32.lib ^
-  bcrypt.lib user32.lib gdi32.lib advapi32.lib dnsapi.lib ws2_32.lib comdlg32.lib
+  bcrypt.lib winsqlite3.lib user32.lib gdi32.lib advapi32.lib dnsapi.lib ws2_32.lib comdlg32.lib
 
 if "%1"=="probe" (
   echo == crprobe
   cl %CFLAGS% tools\probe.cpp %CORE% /Fe:build\crprobe.exe /link /SUBSYSTEM:CONSOLE %LIBS% || exit /b 1
 )
 
-set OUT=build\CameraRoll.exe
-if "%1"=="dev" set OUT=build\CameraRoll-dev.exe
+set OUT=build\Heirloom.exe
+if "%1"=="dev" set OUT=build\Heirloom-dev.exe
 if not exist src\app.cpp exit /b 0
 
 echo == app

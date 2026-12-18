@@ -83,6 +83,8 @@ void pushOpacity(float o);  // a layer at opacity o for what follows
 void popOpacity();
 /** Aspect-fill `bmp` into r (cropped to the centre), rounded corners, at opacity. */
 void imageCover(ID2D1Bitmap* bmp, const R& r, float rad, float opacity);
+/** Draws the part of bmp at `src` (0..1 of its width and height) into r, rounded (r.w/2 for a circle). */
+void imageRegion(ID2D1Bitmap* bmp, float sx, float sy, float sw, float sh, const R& r, float rad, float opacity);
 /** Draw `src` region of bmp into dest with given interpolation. */
 void image(ID2D1Bitmap* bmp, const R& dest, float opacity, bool smooth = true);
 /** A soft shadow under a card. */
@@ -201,7 +203,9 @@ constexpr wchar_t phone = 0xE8EA, folder = 0xE8B7, pc = 0xE977, laptop = 0xE7F8,
                   pano = 0xE7AD, burst = 0xE8B9, raw = 0xE91B, all = 0xE80A, open = 0xE8A7, copy = 0xE8C8,
                   lock = 0xE72E, warning = 0xE7BA, eject = 0xF847, more = 0xE712, volume = 0xE767, mute = 0xE74F,
                   liveRing = 0xF5B0, tag = 0xE8EC, star = 0xE734, globe = 0xE774, details = 0xE8FD, export_ = 0xEDE1,
-                  chevronRight = 0xE76C, hide = 0xED1A, select = 0xE762;
+                  chevronRight = 0xE76C, hide = 0xED1A, select = 0xE762, slideshow = 0xE786, airplane = 0xE709,
+                  stopwatch = 0xE916, clock = 0xE917, monitor = 0xE7F4, cube = 0xE7B8, trash = 0xE74D, shared = 0xE72D,
+                  calendar = 0xE787, app = 0xE71D, eye = 0xE890;
 }
 
 }  // namespace ui
