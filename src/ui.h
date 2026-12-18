@@ -65,6 +65,8 @@ void requestResize(UINT w, UINT h);
 bool begin();
 /** Presents. Returns false if the device was lost (it is recreated). */
 bool end();
+/** Saves the next frame to a 32-bit BMP at `path` (for --shot); `done` is set once written. */
+void captureNextFrame(const std::wstring& path, std::atomic<bool>* done);
 /** Device was recreated: anything holding bitmaps must drop them. */
 extern uint32_t g_deviceGen;
 

@@ -14,10 +14,12 @@ BEGIN
     BLOCK "040904b0"
     BEGIN
       VALUE "FileDescription", "Heirloom"
+      VALUE "CompanyName", "FutureConfig"
+      VALUE "LegalCopyright", "Copyright (c) 2026 the Heirloom authors. MIT licence."
       VALUE "FileVersion", "1.0.0"
       VALUE "ProductName", "Heirloom"
       VALUE "ProductVersion", "1.0.0"
-      VALUE "OriginalFilename", "Heirloom.exe"
+      VALUE "OriginalFilename", "heirloom.exe"
     END
   END
   BLOCK "VarFileInfo"

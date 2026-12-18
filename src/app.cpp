@@ -2,6 +2,7 @@
 // The window thread only gathers input and runs the few things that need it (file dialogs,
 // device notifications); everything else, the photo library included, lives on the render
 // thread, which draws whenever something changed and every refresh while anything moves.
+#include "demo.h"
 #include "exporter.h"
 #include "ios.h"
 #include "library.h"
@@ -85,8 +86,9 @@ struct Settings {
   bool havePlace = false;
 };
 static Settings S;
+static bool g_demo = false;  // --demo: invented libraries, nothing real touched
 
-static std::wstring settingsPath() { return appDir() + L"\\native-settings.json"; }
+static std::wstring settingsPath() { return appDir() + (g_demo ? L"\\demo-settings.json" : L"\\native-settings.json"); }
 static void loadSettings() {
   std::string t;
   if (!readFile(settingsPath(), t)) return;
@@ -156,6 +158,7 @@ struct SourceEntry {
   MacHost mac;
   std::wstring folder;
   bool present = true;
+  int demo = 0;  // --demo: which invented library
 };
 static std::vector<DeviceInfo> g_devices;
 static std::vector<IosDevice> g_iphones;  // through Apple's service (Apple Devices installed)
@@ -168,6 +171,21 @@ static std::string g_openingName;
 
 static void rebuildSources() {
   g_sources.clear();
+  if (g_demo) {
+    SourceEntry a{SourceEntry::Iphone};
+    a.name = "Sam's iPhone";
+    a.sub = "Connected by USB \xC2\xB7 Photos library";
+    a.id = "demo-iphone";
+    a.demo = 1;
+    g_sources.push_back(a);
+    SourceEntry b{SourceEntry::Mac};
+    b.name = "Studio iMac";
+    b.sub = "Sam\xE2\x80\x99s library";
+    b.id = "demo-mac";
+    b.demo = 2;
+    g_sources.push_back(b);
+    return;
+  }
   for (auto& d : g_iphones) {
     SourceEntry e{SourceEntry::Iphone};
     e.name = d.name.empty() ? "iPhone" : d.name;
@@ -677,6 +695,12 @@ static void openSource(const SourceEntry& e) {
   g_opening = true;
   g_viewDirty = true;
   std::string id = e.id;
+  if (e.demo) {
+    g_lib = std::make_unique<Library>(openDemo(e.demo, e.name, e.id, e.kind == SourceEntry::Mac));
+    g_lib->refresh();
+    g_opening = false;
+    return;
+  }
   if (e.kind == SourceEntry::Folder) {
     g_lib = std::make_unique<Library>(openFolder(e.folder));
     g_lib->refresh();
@@ -931,7 +955,7 @@ static void drawSidebar() {
       if (e.kind == SourceEntry::Folder && !e.present) toast("That folder is not there any more.");
       else openSource(e);
     }
-    if (rightClicked(r) && e.kind != SourceEntry::Device && e.kind != SourceEntry::Iphone) {
+    if (rightClicked(r) && e.kind != SourceEntry::Device && e.kind != SourceEntry::Iphone && !e.demo) {
       g_menu = 3;
       g_menuAnchor = r;
       g_add.target = e.mac;
@@ -2668,9 +2692,71 @@ static void drawToast() {
   text(r.cx(), r.cy() - lineH(F_BODY) / 2, F_BODY, col(pal::ink, a), fit(F_BODY, g_toast, w - 30), 1);
 }
 
+// --demo --shot <file.bmp> --view <page> [--size WxH]: opens a page of the demo library, lets the
+// thumbnails arrive, saves one frame and quits. For README and website screenshots.
+static struct {
+  std::wstring path;
+  std::string view = "library";
+  int w = 1480, h = 920;
+  int stage = 0;
+  double t = 0;
+  std::atomic<bool> done{false};
+} g_shot;
+
+static void shotStep() {
+  if (g_shot.path.empty()) return;
+  const PhotosModel* pm = photosNow();
+  double now = nowSec();
+  const std::string& v = g_shot.view;
+  if (g_shot.stage == 0) {
+    if (!g_lib || g_opening || g_lib->listing || !pm) return;
+    S.details = v == "library" || v == "viewer";
+    if (v == "trips") showBrowse(BR_TRIPS);
+    else if (v == "people") showBrowse(BR_PEOPLE);
+    else if (v == "memories") showBrowse(BR_MEMORIES);
+    else if (v == "places") showBrowse(BR_PLACES);
+    else if (v == "trip" || v == "memory") {
+      auto kind = v == "trip" ? PhotoCollection::Trip : PhotoCollection::Memory;
+      auto list = pm->of(kind);
+      int pick = list.empty() ? -1 : list.back();
+      for (int c : list)
+        if (pm->collections[c].title == "Lisbon & Sintra" || pm->collections[c].title == "Summer in Lisbon") pick = c;
+      if (pick >= 0) openCollection(pick, false);
+    } else if (v == "person" && !pm->people.empty()) {
+      openCollection(0, true);
+    }
+    g_shot.stage = 1;
+    g_shot.t = now;
+  } else if (g_shot.stage == 1 && now - g_shot.t > 1.5) {
+    if (v == "library" || v == "viewer") {
+      // A photo with people in it, near the top.
+      int pick = -1;
+      for (int i = 0; i < std::min<int>(static_cast<int>(g_view.size()), 40) && pick < 0; i++) {
+        const PhotoAsset* a = assetOf(g_view[i]);
+        if (a && a->people.size() >= 2 && a->meta && a->meta->width > a->meta->height) pick = i;
+      }
+      if (pick < 0 && !g_view.empty()) pick = 0;
+      if (pick >= 0) {
+        g_focus = g_anchor = pick;
+        if (v == "viewer") openViewer(pick);
+      }
+    }
+    g_shot.stage = 2;
+    g_shot.t = now;
+  } else if (g_shot.stage == 2 && now - g_shot.t > 8 && (g_lib->indexDone >= g_lib->indexTotal || now - g_shot.t > 240)) {
+    captureNextFrame(g_shot.path, &g_shot.done);
+    g_shot.stage = 3;
+  } else if (g_shot.stage == 3 && g_shot.done) {
+    g_shot.stage = 4;
+    PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
+  }
+  wake();
+}
+
 static void frame() {
   takeInput();
   handleEvents();
+  shotStep();
   if (g_viewDirty || (g_lib && g_lib->revision != g_viewRev && nowSec() - g_viewBuiltAt > (g_lib->listing ? 0.6 : 0.15))) {
     Item* focused = g_focus >= 0 && g_focus < static_cast<int>(g_view.size()) ? g_view[g_focus] : nullptr;
     rebuildView();
@@ -2781,7 +2867,13 @@ static void renderThread() {
     return;
   }
   rebuildSources();
-  if (!g_argFolder.empty()) {
+  if (g_demo) {
+    SourceEntry e = g_sources[0];
+    for (auto& s2 : g_sources)
+      if (s2.id == S.lastSource) e = s2;
+    if (!g_shot.path.empty()) e = g_sources[wcsstr(GetCommandLineW(), L"--mac") ? 1 : 0];
+    openSource(e);
+  } else if (!g_argFolder.empty()) {
     // Opened with a folder (Open with, or a shortcut): show it without adding it to the list.
     SourceEntry e{SourceEntry::Folder};
     e.folder = g_argFolder;
@@ -2796,7 +2888,7 @@ static void renderThread() {
   double lastDevScan = 0;
   while (!g_quit) {
     if (g_devicesChanged.exchange(false)) lastDevScan = nowSec() + 1.2;  // debounce plug-in storms
-    if (lastDevScan > 0 && nowSec() >= lastDevScan) { lastDevScan = 0; scanDevices(); }
+    if (lastDevScan > 0 && nowSec() >= lastDevScan && !g_demo) { lastDevScan = 0; scanDevices(); }
     if (IsIconic(g_hwnd)) { WaitForSingleObject(g_wakeEvent, 200); continue; }
     frame();
     if (!animating()) WaitForSingleObject(g_wakeEvent, 250);
@@ -2960,6 +3052,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
   {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    for (int i = 1; argv && i + 1 < argc; i++) {
+      std::wstring a = argv[i];
+      if (a == L"--shot") g_shot.path = argv[i + 1];
+      else if (a == L"--view") g_shot.view = utf8(argv[i + 1]);
+      else if (a == L"--size") swscanf_s(argv[i + 1], L"%dx%d", &g_shot.w, &g_shot.h);
+    }
     if (argv && argc > 1 && dirExists(argv[1])) {
       wchar_t full[MAX_PATH * 4];
       g_argFolder = GetFullPathNameW(argv[1], MAX_PATH * 4, full, nullptr) ? full : argv[1];
@@ -2967,6 +3065,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     }
     LocalFree(argv);
   }
+  // --demo (or HEIRLOOM_DEMO): invented libraries for screenshots; no phone, Mac or folder is touched.
+  g_demo = wcsstr(GetCommandLineW(), L"--demo") != nullptr || GetEnvironmentVariableW(L"HEIRLOOM_DEMO", nullptr, 0) != 0;
   CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
   loadSettings();
   g_wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -2999,7 +3099,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     COLORREF cap = RGB(14, 17, 24);
     DwmSetWindowAttribute(g_hwnd, 35 /*DWMWA_CAPTION_COLOR*/, &cap, sizeof cap);
   }
-  if (S.havePlace) {
+  if (!g_shot.path.empty()) {
+    // A fixed client size for screenshots.
+    UINT dpi = GetDpiForWindow(g_hwnd);
+    RECT r{0, 0, MulDiv(g_shot.w, dpi, 96), MulDiv(g_shot.h, dpi, 96)};
+    AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_NOREDIRECTIONBITMAP, dpi);
+    SetWindowPos(g_hwnd, nullptr, 40, 40, r.right - r.left, r.bottom - r.top, SWP_NOZORDER);
+    ShowWindow(g_hwnd, SW_SHOWNORMAL);
+  } else if (S.havePlace) {
     WINDOWPLACEMENT p = S.place;
     if (show == SW_SHOWMINIMIZED || show == SW_MINIMIZE || show == SW_SHOWMINNOACTIVE) p.showCmd = show;
     SetWindowPlacement(g_hwnd, &p);

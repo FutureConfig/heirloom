@@ -1,5 +1,7 @@
 #include "ui.h"
 
+#include <mutex>
+
 #include <d2d1_1helper.h>
 #include <dcomp.h>
 #include <dxgi1_3.h>
@@ -197,10 +199,68 @@ bool begin() {
   return true;
 }
 
+namespace {
+std::mutex g_capMu;
+std::wstring g_capPath;
+std::atomic<bool>* g_capDone = nullptr;
+
+void captureBackBuffer(const std::wstring& path) {
+  ComPtr<ID3D11Texture2D> back, staging;
+  if (FAILED(g_sc->GetBuffer(0, IID_PPV_ARGS(&back)))) return;
+  D3D11_TEXTURE2D_DESC d;
+  back->GetDesc(&d);
+  d.Usage = D3D11_USAGE_STAGING;
+  d.BindFlags = 0;
+  d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  d.MiscFlags = 0;
+  if (FAILED(G.d3d->CreateTexture2D(&d, nullptr, &staging))) return;
+  G.d3dCtx->CopyResource(staging.Get(), back.Get());
+  D3D11_MAPPED_SUBRESOURCE m;
+  if (FAILED(G.d3dCtx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m))) return;
+  std::string out;
+  BITMAPFILEHEADER fh{};
+  BITMAPINFOHEADER ih{};
+  ih.biSize = sizeof ih;
+  ih.biWidth = static_cast<LONG>(d.Width);
+  ih.biHeight = -static_cast<LONG>(d.Height);  // top-down
+  ih.biPlanes = 1;
+  ih.biBitCount = 32;
+  ih.biCompression = BI_RGB;
+  size_t rowBytes = static_cast<size_t>(d.Width) * 4;
+  fh.bfType = 0x4D42;
+  fh.bfOffBits = sizeof fh + sizeof ih;
+  fh.bfSize = static_cast<DWORD>(fh.bfOffBits + rowBytes * d.Height);
+  out.append(reinterpret_cast<const char*>(&fh), sizeof fh);
+  out.append(reinterpret_cast<const char*>(&ih), sizeof ih);
+  for (UINT y = 0; y < d.Height; y++) out.append(static_cast<const char*>(m.pData) + static_cast<size_t>(y) * m.RowPitch, rowBytes);
+  G.d3dCtx->Unmap(staging.Get(), 0);
+  HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (f == INVALID_HANDLE_VALUE) return;
+  DWORD wrote = 0;
+  WriteFile(f, out.data(), static_cast<DWORD>(out.size()), &wrote, nullptr);
+  CloseHandle(f);
+}
+}  // namespace
+
+void captureNextFrame(const std::wstring& path, std::atomic<bool>* done) {
+  std::lock_guard<std::mutex> lk(g_capMu);
+  g_capPath = path;
+  g_capDone = done;
+}
+
 bool end() {
   while (g_layerDepth > 0) popOpacity();
   while (g_clipDepth > 0) popClip();
   HRESULT hr = G.dc->EndDraw();
+  {
+    std::lock_guard<std::mutex> lk(g_capMu);
+    if (SUCCEEDED(hr) && !g_capPath.empty()) {
+      captureBackBuffer(g_capPath);
+      g_capPath.clear();
+      if (g_capDone) *g_capDone = true;
+      g_capDone = nullptr;
+    }
+  }
   if (SUCCEEDED(hr)) hr = g_sc->Present(1, 0);
   if (hr == D2DERR_RECREATE_TARGET || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
     dropDevice();

@@ -1,9 +1,10 @@
 @echo off
-rem Builds native\build\Heirloom.exe: one portable exe, static CRT, nothing to install.
+rem Builds build\heirloom.exe: one portable exe, static CRT, nothing to install.
 rem Needs the MSVC C++ build tools (VS 2022 or later, or Build Tools) and a Windows SDK.
 rem   build.cmd          the app
 rem   build.cmd probe    also the crprobe.exe diagnostic
-rem   build.cmd dev      the app as Heirloom-dev.exe (leaves a running Heirloom.exe alone)
+rem   build.cmd dev      the app as heirloom-dev.exe (leaves a running heirloom.exe alone)
+rem   build.cmd release  the app, then build\heirloom-<version>-win-x64.zip (exe, README, LICENCE)
 setlocal
 cd /d "%~dp0"
 
@@ -28,7 +29,7 @@ exit /b 1
 if not exist build mkdir build
 if not exist build\obj mkdir build\obj
 set CFLAGS=/nologo /std:c++20 /utf-8 /EHsc /O2 /MT /W3 /MP /DUNICODE /D_UNICODE /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /Fobuild\obj\ /Fdbuild\obj\
-set CORE=src\util.cpp src\plist.cpp src\ios.cpp src\photos.cpp src\iphone.cpp src\meta.cpp src\image.cpp src\source.cpp src\library.cpp src\mac.cpp src\exporter.cpp
+set CORE=src\util.cpp src\plist.cpp src\ios.cpp src\photos.cpp src\iphone.cpp src\demo.cpp src\meta.cpp src\image.cpp src\source.cpp src\library.cpp src\mac.cpp src\exporter.cpp
 set LIBS=ole32.lib oleaut32.lib uuid.lib propsys.lib PortableDeviceGuids.lib windowscodecs.lib shlwapi.lib shell32.lib ^
   bcrypt.lib winsqlite3.lib user32.lib gdi32.lib advapi32.lib dnsapi.lib ws2_32.lib comdlg32.lib
 
@@ -37,8 +38,8 @@ if "%1"=="probe" (
   cl %CFLAGS% tools\probe.cpp %CORE% /Fe:build\crprobe.exe /link /SUBSYSTEM:CONSOLE %LIBS% || exit /b 1
 )
 
-set OUT=build\Heirloom.exe
-if "%1"=="dev" set OUT=build\Heirloom-dev.exe
+set OUT=build\heirloom.exe
+if "%1"=="dev" set OUT=build\heirloom-dev.exe
 if not exist src\app.cpp exit /b 0
 
 echo == app
@@ -47,3 +48,17 @@ cl %CFLAGS% src\app.cpp src\ui.cpp src\video.cpp %CORE% build\obj\app.res /Fe:%O
   /link /SUBSYSTEM:WINDOWS /MANIFEST:NO %LIBS% d3d11.lib dxgi.lib d2d1.lib dwrite.lib dwmapi.lib dcomp.lib dxguid.lib ^
   mfplat.lib mf.lib mfuuid.lib || exit /b 1
 echo == done: %OUT%
+if not "%1"=="release" exit /b 0
+
+rem The version is the one in app.rc, so the zip, the exe and the About text agree.
+for /f "tokens=3 delims=, " %%v in ('findstr /c:"VALUE \"ProductVersion\"" src\app.rc') do set VER=%%~v
+if not defined VER (echo Could not read the version from src\app.rc & exit /b 1)
+set ZIP=build\heirloom-%VER%-win-x64.zip
+if exist build\release rmdir /s /q build\release
+mkdir build\release
+copy /y %OUT% build\release\heirloom.exe >nul || exit /b 1
+copy /y README.md build\release\README.md >nul || exit /b 1
+copy /y LICENSE build\release\LICENSE.txt >nul || exit /b 1
+if exist %ZIP% del %ZIP%
+powershell -NoProfile -Command "Compress-Archive -Path 'build\release\*' -DestinationPath '%ZIP%'" || exit /b 1
+echo == release: %ZIP%
