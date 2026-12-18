@@ -1,6 +1,14 @@
+# build output
+build/
+*.obj
+*.pdb
+*.res
+*.ilk
+
+# leftovers of the earlier .NET version (Camera Roll)
 bin/
 obj/
 publish/
+native/
 *.user
 .vs/
-native/build/
