@@ -26,7 +26,7 @@
 using namespace cr;
 using namespace ui;
 
-static const char* kVersion = "1.0.0";
+static const char* kVersion = "0.1.0";
 
 // ---- cross-thread plumbing ---------------------------------------------------------------------
 static HWND g_hwnd;

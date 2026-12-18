@@ -4,8 +4,8 @@
 1 RT_MANIFEST "app.manifest"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,0,0,0
- PRODUCTVERSION 1,0,0,0
+ FILEVERSION 0,1,0,0
+ PRODUCTVERSION 0,1,0,0
  FILEOS 0x40004L
  FILETYPE 0x1L
 BEGIN
@@ -16,9 +16,9 @@ BEGIN
       VALUE "FileDescription", "Heirloom"
       VALUE "CompanyName", "FutureConfig"
       VALUE "LegalCopyright", "Copyright (c) 2026 the Heirloom authors. MIT licence."
-      VALUE "FileVersion", "1.0.0"
+      VALUE "FileVersion", "0.1.0"
       VALUE "ProductName", "Heirloom"
-      VALUE "ProductVersion", "1.0.0"
+      VALUE "ProductVersion", "0.1.0"
       VALUE "OriginalFilename", "heirloom.exe"
     END
   END
