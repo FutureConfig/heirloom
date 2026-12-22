@@ -5,7 +5,7 @@
 # The Aptabase app that usage statistics are reported to ("A-US-..." or
 # "A-EU-..."). Leave the value empty for a build with no usage statistics:
 # nothing is collected and nothing is sent.
-aptabase_key =
+aptabase_key = A-US-4410039257
 
 # Where "Privacy details" in the Usage statistics dialog leads.
 privacy_url = https://github.com/FutureConfig/heirloom#usage-statistics
