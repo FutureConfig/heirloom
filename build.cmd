@@ -32,7 +32,7 @@ if not exist build\obj mkdir build\obj
 set CFLAGS=/nologo /std:c++20 /utf-8 /EHsc /O2 /MT /W3 /MP /DUNICODE /D_UNICODE /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /Fobuild\obj\ /Fdbuild\obj\
 set CORE=src\util.cpp src\plist.cpp src\ios.cpp src\photos.cpp src\iphone.cpp src\demo.cpp src\meta.cpp src\image.cpp src\source.cpp src\library.cpp src\mac.cpp src\exporter.cpp
 set LIBS=ole32.lib oleaut32.lib uuid.lib propsys.lib PortableDeviceGuids.lib windowscodecs.lib shlwapi.lib shell32.lib ^
-  bcrypt.lib winhttp.lib version.lib winsqlite3.lib user32.lib gdi32.lib advapi32.lib dnsapi.lib ws2_32.lib comdlg32.lib
+  bcrypt.lib ntdll.lib winhttp.lib version.lib winsqlite3.lib user32.lib gdi32.lib advapi32.lib dnsapi.lib ws2_32.lib comdlg32.lib
 
 if "%1"=="probe" (
   echo == crprobe
@@ -45,7 +45,7 @@ if not exist src\app.cpp exit /b 0
 
 echo == app
 rc /nologo /fo build\obj\app.res src\app.rc || exit /b 1
-cl %CFLAGS% src\app.cpp src\ui.cpp src\video.cpp src\update.cpp %CORE% build\obj\app.res /Fe:%OUT% ^
+cl %CFLAGS% src\app.cpp src\ui.cpp src\video.cpp src\update.cpp src\telemetry.cpp %CORE% build\obj\app.res /Fe:%OUT% ^
   /link /SUBSYSTEM:WINDOWS /MANIFEST:NO %LIBS% d3d11.lib dxgi.lib d2d1.lib dwrite.lib dwmapi.lib dcomp.lib dxguid.lib ^
   mfplat.lib mf.lib mfuuid.lib || exit /b 1
 rem The checksum an update checks the download against; a release carries it beside heirloom.exe.

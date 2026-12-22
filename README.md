@@ -162,6 +162,49 @@ asks is the `update_url` line of [`heirloom.params`](heirloom.params); empty tha
 value and the build never asks at all. Version 0.1.0 came before updates, so
 move on from it by hand.
 
+## Usage statistics
+
+Heirloom tells its author how many people use it and what they use it for. It
+comes in two kinds, both anonymous and both sent to
+[Aptabase](https://aptabase.com), an analytics service that works out a country
+and region from the connection and keeps a visitor hash that changes daily, but
+does not store your IP address. The **(i)** beside the name in the sidebar, then
+**Details…**, has a switch for each, and **See what has been sent** opens a local
+log of every event (each line marked `basic` or `detailed`).
+
+**Install count (on unless you turn it off).** `app_started` when Heirloom
+starts and `app_active` once a day while it runs. They carry Heirloom's version,
+the Windows version and build, the processor architecture, your Windows language
+and region setting (such as `en-US`), a **random install id** made once on your
+PC (so one install is not counted twice), how many times Heirloom has been
+started, the week it was first run and the days since, whether it was started as
+the demo, and whether detailed usage is on.
+
+**Detailed usage (off unless you turn it on).** Heirloom asks once, in a bar
+along the bottom of the window. Saying yes adds:
+
+| Event | What it says |
+| --- | --- |
+| `app_started` (more fields) | this PC's processor count, memory, screen size, monitor count and display scaling; the kind of folder the exe runs from (Downloads, Desktop, Program Files, not the path); how many Macs and folders are in the list; thumbnail size, grouping, whether the details pane is open and whether the update check is on |
+| `feature_used` | the first use in a session of: an iPhone's Photos library, a phone as files only, a Mac's library, a folder; Memories, Trips, People & Pets, Places, opening a collection or a person; search, the viewer, playing a video or Live Photo, the metadata list, export, adding a Mac, the About dialog |
+| `daily_summary` | once a day: hours running, how many Macs are in the list, and roughly how big the open library is (such as "10k to 50k") |
+| `session_ended` | how long Heirloom ran |
+| `telemetry_enabled`, `app_upgraded` | that detailed usage was switched on, and a change of version |
+| `update_failed` | that an update could not be installed: the versions it was from and to, the step and the reason, from a fixed list |
+
+**Never sent, in either kind:** your photos or anything in them; file, folder or
+album names; people, places or dates from a library; what you search for; the
+name or address of your phone, Mac or PC; user names; anything you type. Every
+value is a count or comes from a fixed list in the code
+([`src/telemetry.cpp`](src/telemetry.cpp) and the calls to it in `src/app.cpp`).
+At most 150 events a day leave one install.
+
+Turning a switch off stops that kind at once and discards anything still waiting
+to be sent. A copy you build yourself reports to the same Aptabase app, marked
+as a test build while it runs from its `build` folder. The key is the
+`aptabase_key` line of [`heirloom.params`](heirloom.params); empty that value and
+the build has no usage statistics at all, and says so in the dialog.
+
 ## What it does to your phone and your Mac
 
 Nothing that changes them. Heirloom only reads.
@@ -210,7 +253,8 @@ number lives in `src/version.h`; `src/app.manifest` repeats it.
 | `src/image.*` | WIC decode, scale and rotate; JPEG encode; shell thumbnails |
 | `src/exporter.*` | Byte-exact copy, naming, folders and file times |
 | `src/update.*` | The update check and self-update, the same as Farsight's |
-| `src/version.h`, `heirloom.params` | The version number, and where updates come from |
+| `src/telemetry.*` | Anonymous usage statistics, the same module as Farsight's |
+| `src/version.h`, `heirloom.params` | The version number; the Aptabase key, privacy link and where updates come from |
 | `src/demo.*` | The invented library behind `--demo` |
 | `tools/probe.cpp` | `crprobe`: lists devices and libraries and prints what the app would show |
 
@@ -218,7 +262,7 @@ Handy when something misbehaves:
 
 - `heirloom.exe --demo --shot <file.bmp> --view <page>` renders one page of the
   demo library to a file and exits (`library`, `memories`, `trips`, `people`,
-  `places`, `trip`, `viewer`, `about`; add `--mac` for the demo Mac). The screenshots
+  `places`, `trip`, `viewer`, `about`, `usage`; add `--mac` for the demo Mac). The screenshots
   here are made that way.
 - `CR_PLACEHOLDERS=1` draws grey boxes instead of photos, for checking layout
   against a real library without looking at anyone's pictures.
@@ -228,6 +272,9 @@ Handy when something misbehaves:
 - `HEIRLOOM_UPDATE_URL=http://127.0.0.1:<port>/<path>` asks a stand-in on this PC
   instead of GitHub (only a local address is accepted); with
   `HEIRLOOM_UPDATE_INSTALL=1` as well, what it offers is installed unasked.
+- `HEIRLOOM_TELEMETRY_URL=http://127.0.0.1:<port>` sends usage statistics to a
+  stand-in on this PC instead of Aptabase (only a local address is accepted), and
+  `HEIRLOOM_TELEMETRY_DEBUG=1` marks them as coming from a test build.
 - Settings are in `%LOCALAPPDATA%\Heirloom\native-settings.json` and the log in
   `native.log` beside it.
 

@@ -5,6 +5,7 @@
 #include "update.h"
 
 #include "params.h"
+#include "telemetry.h"
 #include "version.h"
 
 #include <windows.h>
@@ -320,8 +321,6 @@ struct State {
     Status st;
     std::thread worker;
     std::mutex swapping;   // held while the exe is being replaced: leaving halfway would leave no exe at all
-    const char* failStage = "";
-    const char* failReason = "";
     bool autoInstall = false;   // a test against a stand-in: install what it offers without being asked
 };
 // Never freed: the worker may still be busy when the process leaves.
@@ -652,16 +651,23 @@ void checkNow() {
     bump();
 }
 
-// stage and reason name the step and the cause in a fixed vocabulary, for the log.
+std::string verText(const Ver& v) {
+    return v.ok() ? std::to_string(v.a) + "." + std::to_string(v.b) + "." + std::to_string(v.c) : "?";
+}
+
+// stage and reason name the step and the cause in a fixed vocabulary, for the log and usage statistics.
 void fail(const char* stage, const char* reason, const std::wstring& why) {
     std::lock_guard<std::mutex> lk(S.mu);
     S.st.phase = Phase::Failed;
     S.st.note = why;
     S.st.progress = 0;
-    S.failStage = stage;
-    S.failReason = reason;
     bump();
     cr::logLine("update to %ls failed at %s: %s", S.st.latest.c_str(), stage, reason);
+    telemetry::track("update_failed", telemetry::Props()
+                                          .s("from", verText(S.current))
+                                          .s("to", verText(parseVer(S.st.latest)))
+                                          .s("stage", stage)
+                                          .s("reason", reason));
 }
 
 void installNow() {

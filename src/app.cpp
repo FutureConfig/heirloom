@@ -3,6 +3,7 @@
 // device notifications); everything else, the photo library included, lives on the render
 // thread, which draws whenever something changed and every refresh while anything moves.
 #include "demo.h"
+#include "telemetry.h"
 #include "update.h"
 #include "version.h"
 #include "exporter.h"
@@ -62,7 +63,7 @@ static void background(std::function<void()> fn) {
 }
 
 // Window-thread requests (dialogs need the window's thread).
-enum ReqKind { RQ_PICK_FOLDER = 1, RQ_PICK_EXPORT, RQ_SHELL_OPEN, RQ_REVEAL };
+enum ReqKind { RQ_PICK_FOLDER = 1, RQ_PICK_EXPORT, RQ_SHELL_OPEN, RQ_REVEAL, RQ_USAGE_LOG };
 struct Req {
   int kind;
   std::wstring arg;
@@ -501,8 +502,13 @@ static void showBrowse(int b) {
   if (g_browse != b) { g_bScroll = g_bScrollT = 0; g_search.set(""); }
   g_browse = b;
   g_browseBack = BR_NONE;
+  if (b == BR_MEMORIES) telemetry::used(telemetry::Use::Memories);
+  else if (b == BR_TRIPS) telemetry::used(telemetry::Use::Trips);
+  else if (b == BR_PEOPLE) telemetry::used(telemetry::Use::People);
+  else if (b == BR_PLACES) telemetry::used(telemetry::Use::Places);
 }
 static void openCollection(int c, bool person) {
+  telemetry::used(person ? telemetry::Use::Person : telemetry::Use::Collection);
   if (g_browse != BR_NONE) g_search.set("");
   g_browseBack = g_browse;
   g_browse = BR_NONE;
@@ -644,7 +650,7 @@ struct Viewer {
 } V;
 
 // ---- dialogs and status ----------------------------------------------------------------------------------------
-enum Dialog { DLG_NONE, DLG_EXPORT, DLG_ADD_MAC, DLG_ABOUT };
+enum Dialog { DLG_NONE, DLG_EXPORT, DLG_ADD_MAC, DLG_ABOUT, DLG_USAGE };
 static int g_dialog = DLG_NONE;
 static int g_menu = 0;  // 1 sort, 2 group, 3 source context
 static R g_menuAnchor;
@@ -698,6 +704,11 @@ static void openSource(const SourceEntry& e) {
   g_opening = true;
   g_viewDirty = true;
   std::string id = e.id;
+  if (!e.demo)  // the kind of source, never which one
+    telemetry::used(e.kind == SourceEntry::Iphone   ? telemetry::Use::IphoneLibrary
+                    : e.kind == SourceEntry::Mac    ? telemetry::Use::MacLibrary
+                    : e.kind == SourceEntry::Folder ? telemetry::Use::Folder
+                                                    : telemetry::Use::DeviceFiles);
   if (e.demo) {
     g_lib = std::make_unique<Library>(openDemo(e.demo, e.name, e.id, e.kind == SourceEntry::Mac));
     g_lib->refresh();
@@ -843,6 +854,7 @@ static void viewerShow(int index) {
 }
 
 static void openViewer(int index) {
+  telemetry::used(telemetry::Use::Viewer);
   if (index < 0 || index >= static_cast<int>(g_view.size())) return;
   ensureVisible(index);
   V.from = tileRect(index);
@@ -888,6 +900,7 @@ static void openExport(std::vector<Item*> items) {
   g_dialog = DLG_EXPORT;
 }
 static void startExportNow() {
+  telemetry::used(telemetry::Use::Export);
   ExportOptions o;
   o.dest = g_exportDest;
   o.naming = S.naming;
@@ -949,7 +962,10 @@ static void drawSidebar() {
     update::Phase up = update::status().phase;
     bool waiting = up == update::Phase::Available || up == update::Phase::Failed;
     R ab{x + w - 30, y - 2, 30, 30};
-    if (iconButton(ab, ic::info, waiting ? "A new version is available" : "About Heirloom and updates", false, 15)) g_dialog = DLG_ABOUT;
+    if (iconButton(ab, ic::info, waiting ? "A new version is available" : "About Heirloom and updates", false, 15)) {
+      g_dialog = DLG_ABOUT;
+      telemetry::used(telemetry::Use::About);
+    }
     if (waiting) circle(ab.r() - 7, ab.y + 7, 4, col(pal::accent));
   }
   y += 40;
@@ -1155,7 +1171,11 @@ static void drawHeader(float x0, float w) {
   // search
   float searchW = std::clamp(right - x0 - 260, 140.f, 300.f);
   R sr{right - searchW, 16, searchW, 32};
-  if (textField(g_search, sr, "Search", ic::search)) { g_viewDirty = true; g_scrollTarget = 0; }
+  if (textField(g_search, sr, "Search", ic::search)) {
+    g_viewDirty = true;
+    g_scrollTarget = 0;
+    if (!g_search.w.empty()) telemetry::used(telemetry::Use::Search);  // that it is used, never what for
+  }
   if (!g_search.w.empty()) {
     R clr{sr.r() - 28, sr.y + 4, 24, 24};
     if (iconButton(clr, ic::close, "Clear", false, 10)) { g_search.set(""); g_viewDirty = true; }
@@ -2070,7 +2090,11 @@ static void drawViewer() {
     V.playingLive = false;
   }
   ID2D1Bitmap* vf = V.playerFor == it ? V.player.frame() : nullptr;
-  if (V.player.isOpen() && !V.player.paused()) keepAnimating();
+  if (V.player.isOpen() && !V.player.paused()) {
+    keepAnimating();
+    telemetry::used(telemetry::Use::Playback);
+  }
+  if (V.info) telemetry::used(telemetry::Use::Metadata);
   float iw = 0, ih = 0;
   int rot = 0;
   if (vf) {
@@ -2430,6 +2454,7 @@ static void macConnect(const MacHost& h) {
         MacHost keep = h;
         auto it = std::find_if(S.macs.begin(), S.macs.end(), [&](const MacHost& m) { return m.id() == keep.id(); });
         if (it == S.macs.end()) S.macs.push_back(keep); else *it = keep;
+        telemetry::used(telemetry::Use::MacAdded);
         saveSettings();
         rebuildSources();
         g_dialog = DLG_NONE;
@@ -2600,7 +2625,7 @@ static void drawAboutDialog() {
                     u.phase == Phase::Restarting;
   if (busy) keepAnimating();
   float a;
-  R c = dialogCard(600, on ? 470.f : 300.f, a);
+  R c = dialogCard(600, on ? 560.f : 390.f, a);
   pushOpacity(a);
   float x = c.x + 28, y = c.y + 24, w = c.w - 56;
   text(x, y, F_TITLE, col(pal::ink), "Heirloom");
@@ -2633,6 +2658,20 @@ static void drawAboutDialog() {
   }
   R done{c.r() - 28 - 100, c.b() - 24 - 36, 100, 36};
   float bx = x;
+  {
+    float uy = done.y - 80;
+    sectionLabel(x, uy, "Usage statistics");
+    text(x, uy + 26, F_BODY, col(pal::ink2),
+         !telemetry::available()  ? "This build has none: nothing is sent."
+         : telemetry::detailed() ? "Sharing anonymous detailed usage."
+         : telemetry::basic()    ? "Counting this install, anonymously."
+                                 : "Switched off: nothing is sent.");
+    if (button({c.r() - 28 - 100, uy + 18, 100, 32}, "Details\xE2\x80\xA6")) {
+      g_dialog = DLG_USAGE;
+      popOpacity();
+      return;
+    }
+  }
   if (on) {
     if (button({bx, done.y, 130, 36}, "Check now", B_PLAIN, ic::refresh, !busy)) update::check();
     bx += 140;
@@ -2647,6 +2686,111 @@ static void drawAboutDialog() {
     g_dialog = DLG_NONE;
   }
   if (button(done, "Done", offer ? B_PLAIN : B_PRIMARY) || keyPressed(VK_ESCAPE) || keyPressed(VK_RETURN)) g_dialog = DLG_NONE;
+  popOpacity();
+}
+
+// ---- usage statistics ------------------------------------------------------------------------
+/** What a detailed start-up event says about how Heirloom is set up: counts and choices only. */
+static telemetry::Props usageExtras() {
+  static const char* groups[] = {"month", "day", "year", "folder", "none", "moment"};
+  telemetry::Props p;
+  p.b("demo", g_demo)
+      .n("macs", static_cast<double>(S.macs.size()))
+      .n("folders", static_cast<double>(S.recent.size()))
+      .n("thumbnail_size", S.size)
+      .s("grouping", groups[std::clamp(S.groupPhotos, 0, 5)])
+      .b("details_pane", S.details)
+      .b("update_check", update::automatic());
+  return p;
+}
+/** How big the open library is, only roughly: an exact count could tell one person's from another's. */
+static const char* librarySize() {
+  size_t n = g_lib && !g_lib->listing ? g_lib->shown.size() : 0;
+  return n == 0 ? "none" : n < 1000 ? "under_1k" : n < 10000 ? "1k_10k" : n < 50000 ? "10k_50k" : n < 100000 ? "50k_100k" : "over_100k";
+}
+/** The start-up event, then a check every minute for the daily ping and summary; also while minimised. */
+static void usageTick() {
+  static const double start = nowSec();
+  static double next = 0;
+  static bool launched = false;
+  if (!telemetry::available()) return;
+  double t = nowSec();
+  if (!launched) {
+    if (t - start < 2) return;
+    launched = true;
+    next = t + 60;
+    telemetry::launched(g_demo ? "demo" : "normal", usageExtras());
+    return;
+  }
+  if (t < next) return;
+  next = t + 60;
+  telemetry::tick(telemetry::Props().b("demo", g_demo).n("macs", static_cast<double>(S.macs.size())).s("library_size", librarySize()));
+}
+
+/** Asked once, along the bottom of the window. */
+static void usageBar(const R& bar) {
+  shadow(bar, 12, 16, 0.6f);
+  rfill(bar, 12, col(0x1A1E29));
+  rstroke(bar, 12, col(pal::signal, 0.4f));
+  float right = bar.r() - 12;
+  auto btn = [&](const std::string& label, int style = B_PLAIN) {
+    float bw = std::max(90.f, textW(F_BOLD, label) + 28);
+    R r{right - bw, bar.cy() - 16, bw, 32};
+    right = r.x - 8;
+    return button(r, label, style);
+  };
+  if (btn("What's collected", B_GHOST)) g_dialog = DLG_USAGE;
+  if (btn("No thanks")) telemetry::setDetailed(false, "banner", {});
+  if (btn("Share usage", B_PRIMARY)) telemetry::setDetailed(true, "banner", usageExtras());
+  float tw = right - 8 - (bar.x + 18);
+  text(bar.x + 18, bar.y + 12, F_BOLD, col(pal::ink), fit(F_BOLD, "Share detailed usage to help improve Heirloom?", tw));
+  text(bar.x + 18, bar.y + 34, F_SMALL, col(pal::ink2), fit(F_SMALL, "Installs are already counted. This adds features used, never your photos.", tw));
+}
+
+/** What Heirloom reports about its own use, and the switches for it. */
+static void drawUsageDialog() {
+  const bool can = telemetry::available();
+  float a;
+  R c = dialogCard(600, can ? 500.f : 200.f, a);
+  pushOpacity(a);
+  float x = c.x + 28, y = c.y + 24, w = c.w - 56;
+  text(x, y, F_TITLE, col(pal::ink), "Usage statistics");
+  y += 44;
+  auto note = [&](const char* t, uint32_t color) { y += para({x, y, w, 100}, F_SMALL, col(color), t); };
+  auto toggle = [&](const char* label, bool on) {
+    text(x, y + 6, F_BOLD, col(pal::ink), label);
+    int v = segmented({x + w - 120, y, 120, 30}, {"Off", "On"}, on ? 1 : 0);
+    y += 38;
+    return v;
+  };
+  if (!can) {
+    note("This build has no usage statistics: nothing is collected and nothing is sent.", pal::ink2);
+  } else {
+    note("Heirloom can tell its author how many people use it and what they use it for. Both kinds below are anonymous and go to "
+         "Aptabase, an analytics service that records the country and region a report came from but does not store your IP address.",
+         pal::ink2);
+    y += 18;
+    if (int v = toggle("Count this install", telemetry::basic()); v >= 0) telemetry::setBasic(v == 1);
+    note("On unless you turn it off. Sent when Heirloom starts and once a day while it runs: Heirloom's version, the Windows version, "
+         "your language setting and a random id made on this PC.",
+         pal::ink2);
+    y += 18;
+    if (int v = toggle("Share detailed usage", telemetry::detailed()); v >= 0) telemetry::setDetailed(v == 1, "settings", usageExtras());
+    note("Off unless you turn it on. Adds which features get used, whether you open an iPhone, a Mac or a folder, roughly how big the "
+         "library is, your view settings, and this PC's processor count, memory and screen size.",
+         pal::ink2);
+    y += 18;
+    note("Never sent: your photos or anything in them, file or album names, people, places, dates, searches, or the names of your "
+         "phone, Mac or PC.",
+         pal::ink);
+  }
+  R done{c.r() - 28 - 100, c.b() - 24 - 36, 100, 36};
+  if (can) {
+    if (button({x, done.y, 190, 36}, "See what has been sent")) request(RQ_USAGE_LOG);
+    std::wstring url = telemetry::privacyUrl();
+    if (!url.empty() && button({x + 200, done.y, 130, 36}, "Privacy details", B_GHOST)) openUrl(url);
+  }
+  if (button(done, "Done", B_PRIMARY) || keyPressed(VK_ESCAPE) || keyPressed(VK_RETURN)) g_dialog = DLG_NONE;
   popOpacity();
 }
 
@@ -2935,8 +3079,8 @@ static void shotStep() {
       if (pick >= 0) openCollection(pick, false);
     } else if (v == "person" && !pm->people.empty()) {
       openCollection(0, true);
-    } else if (v == "about") {
-      g_dialog = DLG_ABOUT;
+    } else if (v == "about" || v == "usage") {
+      g_dialog = v == "about" ? DLG_ABOUT : DLG_USAGE;
     }
     g_shot.stage = 1;
     g_shot.t = now;
@@ -3007,7 +3151,9 @@ static void frame() {
   static update::Status ust;
   if (update::seq() != ust.seq) ust = update::status();
   const bool showUpdate = updateBarShown(ust) && mainW >= 560;
-  const float updateH = showUpdate ? kUpdateBarH + 12 : 0.f;
+  const bool askUsage = telemetry::undecided() && mainW >= 560;
+  const float usageH = askUsage ? kUpdateBarH + 8 : 0.f;
+  const float updateH = (showUpdate ? kUpdateBarH + 8 : 0.f) + usageH + (showUpdate || askUsage ? 4.f : 0.f);
   g_gridR = {mainX, kHeaderTop, mainW, G.H - kHeaderTop - kStatusH - updateH};
   // Keys first for the topmost thing that wants them.
   if (top == 0) {
@@ -3019,7 +3165,8 @@ static void frame() {
   if (top == 0) gridKeys();
   drawDetails({mainX + mainW, 0, g_detailsW, G.H - kStatusH});
   drawStatus({mainX, G.H - kStatusH, G.W - mainX, kStatusH});
-  if (showUpdate) updateBar({mainX + 12, G.H - kStatusH - kUpdateBarH - 8, mainW - 24, kUpdateBarH}, ust);
+  if (askUsage) usageBar({mainX + 12, G.H - kStatusH - kUpdateBarH - 8, mainW - 24, kUpdateBarH});
+  if (showUpdate) updateBar({mainX + 12, G.H - kStatusH - kUpdateBarH - 8 - usageH, mainW - 24, kUpdateBarH}, ust);
   drawToast();
   drawViewer();
   if (g_dialog) {
@@ -3027,6 +3174,7 @@ static void frame() {
     if (g_dialog == DLG_EXPORT) drawExportDialog();
     else if (g_dialog == DLG_ADD_MAC) drawAddMacDialog();
     else if (g_dialog == DLG_ABOUT) drawAboutDialog();
+    else if (g_dialog == DLG_USAGE) drawUsageDialog();
     setLayer(0);
   }
   if (g_menu) {
@@ -3108,6 +3256,7 @@ static void renderThread() {
   while (!g_quit) {
     if (g_devicesChanged.exchange(false)) lastDevScan = nowSec() + 1.2;  // debounce plug-in storms
     if (lastDevScan > 0 && nowSec() >= lastDevScan && !g_demo) { lastDevScan = 0; scanDevices(); }
+    usageTick();
     // A new version is in place: restart, but never in the middle of an export.
     if (g_restartDue && (!g_export || g_export->finished)) { g_restartDue = false; PostMessageW(g_hwnd, WM_APP_RESTART, 0, 0); }
     if (IsIconic(g_hwnd)) { WaitForSingleObject(g_wakeEvent, 200); continue; }
@@ -3252,6 +3401,12 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (!f.empty()) onUi([f] { g_exportDest = f; });
       } else if (r->kind == RQ_SHELL_OPEN) {
         ShellExecuteW(hwnd, L"open", r->arg.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+      } else if (r->kind == RQ_USAGE_LOG) {
+        // Everything sent so far, in Notepad. An empty file says nothing has been.
+        std::wstring f = telemetry::logFile();
+        HANDLE made = CreateFileW(f.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
+        if (made != INVALID_HANDLE_VALUE) CloseHandle(made);
+        ShellExecuteW(hwnd, L"open", L"notepad.exe", (L"\"" + f + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
       }
       return 0;
     }
@@ -3305,6 +3460,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
   g_demo = wcsstr(GetCommandLineW(), L"--demo") != nullptr || GetEnvironmentVariableW(L"HEIRLOOM_DEMO", nullptr, 0) != 0;
   CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
   loadSettings();
+  telemetry::init(appDir() + L"\\", kVersion, !g_shot.path.empty());
   // Once a new version is in place, the window is asked to close (and the new one is started below).
   update::init(appDir() + L"\\update.ini", !g_shot.path.empty(), g_demo, [] { g_restartDue = true; wake(); });
   g_updatedFrom = utf8(update::updatedFrom());
@@ -3367,6 +3523,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     MessageBoxW(nullptr, L"The new version of Heirloom is installed, but it did not start. Please start Heirloom again.", L"Heirloom",
                 MB_ICONWARNING);
   update::shutdown();
+  telemetry::shutdown(telemetry::Props().b("demo", g_demo));
   CoUninitialize();
   return 0;
 }

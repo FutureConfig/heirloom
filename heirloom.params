@@ -2,6 +2,14 @@
 # build.cmd packs this file into heirloom.exe, which reads it at start-up.
 # Lines are "name = value"; a line starting with # is a comment.
 
+# The Aptabase app that usage statistics are reported to ("A-US-..." or
+# "A-EU-..."). Leave the value empty for a build with no usage statistics:
+# nothing is collected and nothing is sent.
+aptabase_key =
+
+# Where "Privacy details" in the Usage statistics dialog leads.
+privacy_url = https://github.com/FutureConfig/heirloom#usage-statistics
+
 # Where Heirloom asks whether there is a newer version of itself: the GitHub
 # API's record of this repository's latest release, which has to carry
 # heirloom.exe and heirloom.exe.sha256. Leave the value empty for a build that
