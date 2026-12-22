@@ -5,6 +5,7 @@ rem   build.cmd          the app
 rem   build.cmd probe    also the crprobe.exe diagnostic
 rem   build.cmd dev      the app as heirloom-dev.exe (leaves a running heirloom.exe alone)
 rem   build.cmd release  the app, then build\heirloom-<version>-win-x64.zip (exe, README, LICENCE)
+rem A full build also writes build\heirloom.exe.sha256: a release carries it beside heirloom.exe for updates.
 setlocal
 cd /d "%~dp0"
 
@@ -31,7 +32,7 @@ if not exist build\obj mkdir build\obj
 set CFLAGS=/nologo /std:c++20 /utf-8 /EHsc /O2 /MT /W3 /MP /DUNICODE /D_UNICODE /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /Fobuild\obj\ /Fdbuild\obj\
 set CORE=src\util.cpp src\plist.cpp src\ios.cpp src\photos.cpp src\iphone.cpp src\demo.cpp src\meta.cpp src\image.cpp src\source.cpp src\library.cpp src\mac.cpp src\exporter.cpp
 set LIBS=ole32.lib oleaut32.lib uuid.lib propsys.lib PortableDeviceGuids.lib windowscodecs.lib shlwapi.lib shell32.lib ^
-  bcrypt.lib winsqlite3.lib user32.lib gdi32.lib advapi32.lib dnsapi.lib ws2_32.lib comdlg32.lib
+  bcrypt.lib winhttp.lib version.lib winsqlite3.lib user32.lib gdi32.lib advapi32.lib dnsapi.lib ws2_32.lib comdlg32.lib
 
 if "%1"=="probe" (
   echo == crprobe
@@ -44,15 +45,17 @@ if not exist src\app.cpp exit /b 0
 
 echo == app
 rc /nologo /fo build\obj\app.res src\app.rc || exit /b 1
-cl %CFLAGS% src\app.cpp src\ui.cpp src\video.cpp %CORE% build\obj\app.res /Fe:%OUT% ^
+cl %CFLAGS% src\app.cpp src\ui.cpp src\video.cpp src\update.cpp %CORE% build\obj\app.res /Fe:%OUT% ^
   /link /SUBSYSTEM:WINDOWS /MANIFEST:NO %LIBS% d3d11.lib dxgi.lib d2d1.lib dwrite.lib dwmapi.lib dcomp.lib dxguid.lib ^
   mfplat.lib mf.lib mfuuid.lib || exit /b 1
+rem The checksum an update checks the download against; a release carries it beside heirloom.exe.
+if not "%1"=="dev" powershell -NoProfile -Command "$h = (Get-FileHash -Algorithm SHA256 -LiteralPath '%OUT%').Hash.ToLower(); [IO.File]::WriteAllText('%OUT%.sha256', $h + '  heirloom.exe' + [char]10)" || exit /b 1
 echo == done: %OUT%
 if not "%1"=="release" exit /b 0
 
-rem The version is the one in app.rc, so the zip, the exe and the About text agree.
-for /f "tokens=3 delims=, " %%v in ('findstr /c:"VALUE \"ProductVersion\"" src\app.rc') do set VER=%%~v
-if not defined VER (echo Could not read the version from src\app.rc & exit /b 1)
+rem The version is the one in src\version.h, so the zip, the exe and the About dialog agree.
+for /f "tokens=3" %%v in ('findstr /b /c:"#define HEIRLOOM_VERSION " src\version.h') do set VER=%%~v
+if not defined VER (echo Could not read the version from src\version.h & exit /b 1)
 set ZIP=build\heirloom-%VER%-win-x64.zip
 if exist build\release rmdir /s /q build\release
 mkdir build\release

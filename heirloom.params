@@ -1,0 +1,13 @@
+# Heirloom's parameters: values that are configuration rather than code.
+# build.cmd packs this file into heirloom.exe, which reads it at start-up.
+# Lines are "name = value"; a line starting with # is a comment.
+
+# Where Heirloom asks whether there is a newer version of itself: the GitHub
+# API's record of this repository's latest release, which has to carry
+# heirloom.exe and heirloom.exe.sha256. Leave the value empty for a build that
+# never checks.
+update_url = https://api.github.com/repos/FutureConfig/heirloom/releases/latest
+
+# Every release, for "All releases" in the About dialog. A version's own page
+# is <releases_url>/tag/v<version>.
+releases_url = https://github.com/FutureConfig/heirloom/releases

@@ -132,6 +132,36 @@ full disk access for remote users**.
   already there with the same name and size is skipped, and each file's date is
   set to when it was taken.
 
+## Updates
+
+When it starts, and once a day while it runs, Heirloom asks GitHub for this
+repository's latest release. That is one request to `api.github.com`, carrying
+Heirloom's version and nothing else (GitHub sees the address it comes from, as
+it does for any visit). A newer version is only offered, in a bar along the
+bottom of the window, with **What's new** for its release notes; **Not now**
+puts the bar away until Heirloom next checks. Nothing is downloaded until you
+click **Install update**. Then Heirloom:
+
+- asks GitHub again, so it installs the latest release as it stands then;
+- downloads that release's `heirloom.exe` into the folder the running copy is in;
+- checks the download against the release: the size GitHub lists, the SHA-256
+  checksum published beside it as `heirloom.exe.sha256`, that it is a Windows
+  program, and the version written inside it;
+- renames the running copy `heirloom.exe.old`, gives the download its name and
+  restarts, waiting for an export to finish first. Your sources and settings
+  carry over, and the new copy deletes the old one.
+
+If a check fails, nothing is replaced, the download is deleted and the bar says
+why. A copy that cannot replace itself, because it is in a folder it cannot
+write to or was built from source, offers the release's download page instead.
+
+The **(i)** beside the name at the top of the sidebar has the switch for the
+daily check, **Check now** and a link to every release. With the switch off,
+Heirloom asks only when you click **Check now**, and so does the demo. Where it
+asks is the `update_url` line of [`heirloom.params`](heirloom.params); empty that
+value and the build never asks at all. Version 0.1.0 came before updates, so
+move on from it by hand.
+
 ## What it does to your phone and your Mac
 
 Nothing that changes them. Heirloom only reads.
@@ -160,6 +190,10 @@ only in iCloud show only what is on the device.
 .\build.cmd probe      # also build\crprobe.exe, the core without a window
 ```
 
+A full build also writes `build\heirloom.exe.sha256`. A release carries both
+files, under those names, because they are what an update looks for. The version
+number lives in `src/version.h`; `src/app.manifest` repeats it.
+
 | File | Role |
 |---|---|
 | `src/ui.*` | Direct2D/DirectWrite immediate-mode UI on a DirectComposition swap chain (Mica shows through), with eased animation |
@@ -175,6 +209,8 @@ only in iCloud show only what is on the device.
 | `src/meta.*` | EXIF, GPS, Apple maker note, XMP, IPTC, HEIF and QuickTime reader |
 | `src/image.*` | WIC decode, scale and rotate; JPEG encode; shell thumbnails |
 | `src/exporter.*` | Byte-exact copy, naming, folders and file times |
+| `src/update.*` | The update check and self-update, the same as Farsight's |
+| `src/version.h`, `heirloom.params` | The version number, and where updates come from |
 | `src/demo.*` | The invented library behind `--demo` |
 | `tools/probe.cpp` | `crprobe`: lists devices and libraries and prints what the app would show |
 
@@ -182,10 +218,16 @@ Handy when something misbehaves:
 
 - `heirloom.exe --demo --shot <file.bmp> --view <page>` renders one page of the
   demo library to a file and exits (`library`, `memories`, `trips`, `people`,
-  `places`, `trip`, `viewer`; add `--mac` for the demo Mac). The screenshots
+  `places`, `trip`, `viewer`, `about`; add `--mac` for the demo Mac). The screenshots
   here are made that way.
 - `CR_PLACEHOLDERS=1` draws grey boxes instead of photos, for checking layout
   against a real library without looking at anyone's pictures.
+- `heirloom.exe --selftest-update <file>` asks for the latest release once and
+  writes what came back to `<file>`, including whether this copy could replace
+  itself. Nothing is downloaded.
+- `HEIRLOOM_UPDATE_URL=http://127.0.0.1:<port>/<path>` asks a stand-in on this PC
+  instead of GitHub (only a local address is accepted); with
+  `HEIRLOOM_UPDATE_INSTALL=1` as well, what it offers is installed unasked.
 - Settings are in `%LOCALAPPDATA%\Heirloom\native-settings.json` and the log in
   `native.log` beside it.
 

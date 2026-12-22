@@ -3,6 +3,8 @@
 // device notifications); everything else, the photo library included, lives on the render
 // thread, which draws whenever something changed and every refresh while anything moves.
 #include "demo.h"
+#include "update.h"
+#include "version.h"
 #include "exporter.h"
 #include "ios.h"
 #include "library.h"
@@ -26,7 +28,7 @@
 using namespace cr;
 using namespace ui;
 
-static const char* kVersion = "0.1.0";
+static const char* kVersion = HEIRLOOM_VERSION;
 
 // ---- cross-thread plumbing ---------------------------------------------------------------------
 static HWND g_hwnd;
@@ -36,6 +38,7 @@ static std::atomic<bool> g_devicesChanged{true};
 static std::atomic<LPCWSTR> g_cursor{IDC_ARROW};
 constexpr UINT WM_APP_REQ = WM_APP + 1;
 constexpr UINT WM_APP_CURSOR = WM_APP + 2;
+constexpr UINT WM_APP_RESTART = WM_APP + 3;  // the updater put a new version in place
 
 static void wake() { SetEvent(g_wakeEvent); }
 static std::wstring g_argFolder;  // a folder named on the command line
@@ -641,7 +644,7 @@ struct Viewer {
 } V;
 
 // ---- dialogs and status ----------------------------------------------------------------------------------------
-enum Dialog { DLG_NONE, DLG_EXPORT, DLG_ADD_MAC };
+enum Dialog { DLG_NONE, DLG_EXPORT, DLG_ADD_MAC, DLG_ABOUT };
 static int g_dialog = DLG_NONE;
 static int g_menu = 0;  // 1 sort, 2 group, 3 source context
 static R g_menuAnchor;
@@ -941,6 +944,14 @@ static void drawSidebar() {
   pushClip(side);
   // app mark
   text(x + 8, y, F_H2, col(pal::ink), "Heirloom");
+  {
+    // About and updates; a dot when a newer version is waiting.
+    update::Phase up = update::status().phase;
+    bool waiting = up == update::Phase::Available || up == update::Phase::Failed;
+    R ab{x + w - 30, y - 2, 30, 30};
+    if (iconButton(ab, ic::info, waiting ? "A new version is available" : "About Heirloom and updates", false, 15)) g_dialog = DLG_ABOUT;
+    if (waiting) circle(ab.r() - 7, ab.y + 7, 4, col(pal::accent));
+  }
   y += 40;
 
   sectionLabel(x + 8, y, "Sources");
@@ -2439,6 +2450,206 @@ static void macConnect(const MacHost& h) {
   });
 }
 
+// ---- updates ---------------------------------------------------------------------------------
+// A newer version is offered in a bar along the bottom; the About dialog has the switch for the
+// daily check. The work is in update.cpp, the same updater as Farsight's.
+static std::atomic<bool> g_restartDue{false};  // the updater is done; the render thread asks for the restart when no export is running
+static bool g_restart = false;          // window thread: a new version is in place; start it once settings are saved
+static std::string g_updatedFrom;       // --updated=: this run replaced that version (a note until it is dismissed)
+static int64_t g_updateHiddenAt = -1;   // "Not now": the bar stays away until a later check finds the version again
+constexpr float kUpdateBarH = 64;
+
+static void openUrl(const std::wstring& url) {
+  // Web pages only: a link that came in GitHub's answer must not be able to start anything else.
+  if (!_wcsnicmp(url.c_str(), L"https://", 8)) request(RQ_SHELL_OPEN, url);
+}
+
+// "today at 14:05", "yesterday at 09:12", "on 3 Dec at 14:05", as this PC writes times.
+static std::string whenText(int64_t unixSec) {
+  const uint64_t t = (static_cast<uint64_t>(unixSec) + 11644473600ull) * 10000000ull;
+  const FILETIME ft{static_cast<DWORD>(t), static_cast<DWORD>(t >> 32)};
+  SYSTEMTIME utc{}, st{}, now{};
+  FileTimeToSystemTime(&ft, &utc);
+  if (!SystemTimeToTzSpecificLocalTime(nullptr, &utc, &st)) st = utc;
+  GetLocalTime(&now);
+  auto day = [](const SYSTEMTIME& x) {
+    FILETIME f{};
+    SystemTimeToFileTime(&x, &f);
+    return static_cast<int64_t>(((static_cast<uint64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime) / 864000000000ull);
+  };
+  wchar_t clock[32] = L"", date[32] = L"";
+  GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &st, nullptr, clock, 32);
+  const int64_t ago = day(now) - day(st);
+  if (ago == 0) return "today at " + utf8(clock);
+  if (ago == 1) return "yesterday at " + utf8(clock);
+  GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, L"d MMM", date, 32, nullptr);
+  return "on " + utf8(date) + " at " + utf8(clock);
+}
+
+// A note from the updater as a sentence of its own.
+static std::string sentence(std::string s) {
+  if (s.empty()) return s;
+  s[0] = static_cast<char>(toupper(static_cast<unsigned char>(s[0])));
+  if (s.back() != '.') s += '.';
+  return s;
+}
+
+// Where updating stands, in a line.
+static std::string updateLine(const update::Status& u) {
+  using update::Phase;
+  std::string cur = utf8(u.current), latest = utf8(u.latest);
+  switch (u.phase) {
+    case Phase::Off: return utf8(u.note);
+    case Phase::Idle: return u.checkedAt ? "Last checked " + whenText(u.checkedAt) + "." : "Not checked yet.";
+    case Phase::Checking: return "Asking GitHub for the latest release\xE2\x80\xA6";
+    case Phase::Latest: return "Heirloom " + cur + " is the latest version. Checked " + whenText(u.checkedAt) + ".";
+    case Phase::CheckFailed: return "Could not check for updates: " + utf8(u.note) + ".";
+    case Phase::Available:
+      return "Heirloom " + latest + " is available" + (u.published.empty() ? std::string() : ", released " + utf8(u.published)) +
+             ". You have " + cur + ".";
+    case Phase::Downloading: return fmt("Downloading Heirloom %s\xE2\x80\xA6 %d%%", latest.c_str(), static_cast<int>(u.progress * 100 + 0.5));
+    case Phase::Installing: return "Checking the download and putting Heirloom " + latest + " in place\xE2\x80\xA6";
+    case Phase::Restarting: return "Restarting with Heirloom " + latest + "\xE2\x80\xA6";
+    case Phase::Failed: return "Heirloom " + latest + " could not be installed: " + utf8(u.note) + ". This copy is unchanged.";
+  }
+  return {};
+}
+
+static bool updateBarShown(const update::Status& u) {
+  using update::Phase;
+  switch (u.phase) {
+    case Phase::Available:
+    case Phase::Failed: return u.checkedAt != g_updateHiddenAt;
+    case Phase::Downloading:
+    case Phase::Installing:
+    case Phase::Restarting: return true;
+    default: return !g_updatedFrom.empty();
+  }
+}
+
+// The bar along the bottom: a newer version, its download, or (on the first run after an update)
+// a note that it happened.
+static void updateBar(const R& bar, const update::Status& u) {
+  using update::Phase;
+  shadow(bar, 12, 16, 0.6f);
+  rfill(bar, 12, col(0x1A1E29));
+  rstroke(bar, 12, col(pal::accent, 0.45f));
+  float right = bar.r() - 12;
+  auto btn = [&](const std::string& label, int style = B_PLAIN) {  // laid out from the right-hand end leftwards
+    float bw = std::max(96.f, textW(F_BOLD, label) + 32);
+    R r{right - bw, bar.cy() - 16, bw, 32};
+    right = r.x - 8;
+    return button(r, label, style);
+  };
+  std::string title, sub;
+  Color subColor = col(pal::ink2);
+  std::string latest = utf8(u.latest), cur = utf8(u.current);
+  switch (u.phase) {
+    case Phase::Available:
+    case Phase::Failed: {
+      bool failed = u.phase == Phase::Failed;
+      title = failed ? "Heirloom " + latest + " could not be installed. This copy is unchanged." : "Heirloom " + latest + " is available. You have " + cur + ".";
+      if (failed) {
+        sub = sentence(utf8(u.note));
+        subColor = col(pal::bad);
+      } else if (!u.canInstall) {
+        sub = utf8(u.note);
+        subColor = col(pal::warn);
+      } else {
+        sub = "Installing restarts Heirloom. Your sources and settings carry over.";
+      }
+      if (btn("Not now", B_GHOST)) g_updateHiddenAt = u.checkedAt;
+      if (!u.canInstall) {
+        if (btn("Download page", B_PRIMARY)) openUrl(u.notesUrl);
+      } else {
+        if (btn(failed ? "Release page" : "What's new")) openUrl(u.notesUrl);
+        if (btn(failed ? "Try again" : "Install update", B_PRIMARY)) update::install();
+      }
+      break;
+    }
+    case Phase::Downloading:
+    case Phase::Installing:
+    case Phase::Restarting: {
+      title = updateLine(u);
+      sub = g_export && !g_export->finished ? "Heirloom restarts by itself once the export has finished."
+                                            : "Heirloom restarts by itself when the new version is in place.";
+      float part = u.phase == Phase::Downloading ? static_cast<float>(u.progress) : 1.f;
+      progressBar({bar.x + 16, bar.b() - 9, bar.w - 32, 3}, part, col(pal::accent));
+      keepAnimating();
+      break;
+    }
+    default: {  // the first run after an update
+      title = "Heirloom is now " + cur + ".";
+      sub = "Updated from " + g_updatedFrom + ". Your sources and settings carried over.";
+      if (btn("OK", B_PRIMARY)) g_updatedFrom.clear();
+      if (btn("What's new")) openUrl(update::notesUrl(u.current));
+      break;
+    }
+  }
+  float tw = right - 8 - (bar.x + 18);
+  text(bar.x + 18, bar.y + 12, F_BOLD, col(pal::ink), fit(F_BOLD, title, tw));
+  text(bar.x + 18, bar.y + 34, F_SMALL, subColor, fit(F_SMALL, sub, tw));
+}
+
+// About Heirloom: the version, where it lives, and updates.
+static void drawAboutDialog() {
+  using update::Phase;
+  const update::Status u = update::status();
+  const bool on = u.phase != Phase::Off;
+  const bool busy = u.phase == Phase::Checking || u.phase == Phase::Downloading || u.phase == Phase::Installing ||
+                    u.phase == Phase::Restarting;
+  if (busy) keepAnimating();
+  float a;
+  R c = dialogCard(600, on ? 470.f : 300.f, a);
+  pushOpacity(a);
+  float x = c.x + 28, y = c.y + 24, w = c.w - 56;
+  text(x, y, F_TITLE, col(pal::ink), "Heirloom");
+  text(x + textW(F_TITLE, "Heirloom") + 12, y + 9, F_BODY, col(pal::ink3), std::string("version ") + kVersion);
+  y += 40;
+  y += para({x, y, w, 100}, F_BODY, col(pal::ink2),
+            "Your iPhone and Mac photo libraries, on Windows. Free and open source under the MIT licence, from FutureConfig.");
+  y += 22;
+  sectionLabel(x, y, "Updates");
+  y += 26;
+  if (!on) {
+    y += para({x, y, w, 60}, F_BODY, col(pal::ink2), utf8(u.note));
+  } else {
+    y += para({x, y, w, 80}, F_SMALL, col(pal::ink2),
+              "When Heirloom starts, and once a day while it runs, it asks GitHub whether there is a newer release. A new "
+              "version is only offered: nothing is downloaded until you choose to install it.");
+    y += 14;
+    text(x, y + 6, F_BOLD, col(pal::ink), "Check for updates");
+    if (int v = segmented({x + w - 120, y, 120, 30}, {"Off", "On"}, update::automatic() ? 1 : 0); v >= 0) update::setAutomatic(v == 1);
+    y += 46;
+    y += para({x, y, w, 80}, F_SMALL, col(pal::ink2),
+              "Installing downloads heirloom.exe from the release, checks it against the SHA-256 checksum published with it, "
+              "puts it in place of this copy and restarts Heirloom. Sources, settings and caches carry over.");
+    y += 14;
+    Color lc = u.phase == Phase::Latest ? col(pal::good)
+               : u.phase == Phase::CheckFailed || u.phase == Phase::Failed ? col(pal::bad)
+                                                                         : col(pal::ink);
+    y += para({x, y, w, 60}, F_BODY, lc, updateLine(u));
+    if (u.phase == Phase::Available && !u.canInstall) y += para({x, y + 4, w, 60}, F_SMALL, col(pal::warn), utf8(u.note));
+  }
+  R done{c.r() - 28 - 100, c.b() - 24 - 36, 100, 36};
+  float bx = x;
+  if (on) {
+    if (button({bx, done.y, 130, 36}, "Check now", B_PLAIN, ic::refresh, !busy)) update::check();
+    bx += 140;
+  }
+  std::wstring all = update::releasesUrl();
+  if (!all.empty() && button({bx, done.y, 130, 36}, "All releases", B_GHOST)) openUrl(all);
+  bool offer = (u.phase == Phase::Available || u.phase == Phase::Failed) && u.canInstall;
+  if (offer && button({done.x - 10 - 150, done.y, 150, 36}, u.phase == Phase::Failed ? "Try again" : "Install update", B_PRIMARY,
+                      ic::download)) {
+    update::install();
+    g_updateHiddenAt = -1;  // the bar along the bottom shows how it goes, even after "Not now"
+    g_dialog = DLG_NONE;
+  }
+  if (button(done, "Done", offer ? B_PLAIN : B_PRIMARY) || keyPressed(VK_ESCAPE) || keyPressed(VK_RETURN)) g_dialog = DLG_NONE;
+  popOpacity();
+}
+
 static void drawAddMacDialog() {
   float a;
   R c = dialogCard(600, 540, a);
@@ -2724,6 +2935,8 @@ static void shotStep() {
       if (pick >= 0) openCollection(pick, false);
     } else if (v == "person" && !pm->people.empty()) {
       openCollection(0, true);
+    } else if (v == "about") {
+      g_dialog = DLG_ABOUT;
     }
     g_shot.stage = 1;
     g_shot.t = now;
@@ -2791,7 +3004,11 @@ static void frame() {
   g_detailsW = anim(hid("details-w"), detailsTarget, 16.f, 0.3f);
   float mainX = g_sidebarW, mainW = G.W - g_sidebarW - g_detailsW;
   fill({mainX, 0, G.W - mainX, G.H}, col(pal::bg, G.mica ? 0.94f : 1.f));
-  g_gridR = {mainX, kHeaderTop, mainW, G.H - kHeaderTop - kStatusH};
+  static update::Status ust;
+  if (update::seq() != ust.seq) ust = update::status();
+  const bool showUpdate = updateBarShown(ust) && mainW >= 560;
+  const float updateH = showUpdate ? kUpdateBarH + 12 : 0.f;
+  g_gridR = {mainX, kHeaderTop, mainW, G.H - kHeaderTop - kStatusH - updateH};
   // Keys first for the topmost thing that wants them.
   if (top == 0) {
     globalKeys();
@@ -2802,12 +3019,14 @@ static void frame() {
   if (top == 0) gridKeys();
   drawDetails({mainX + mainW, 0, g_detailsW, G.H - kStatusH});
   drawStatus({mainX, G.H - kStatusH, G.W - mainX, kStatusH});
+  if (showUpdate) updateBar({mainX + 12, G.H - kStatusH - kUpdateBarH - 8, mainW - 24, kUpdateBarH}, ust);
   drawToast();
   drawViewer();
   if (g_dialog) {
     setLayer(2);
     if (g_dialog == DLG_EXPORT) drawExportDialog();
     else if (g_dialog == DLG_ADD_MAC) drawAddMacDialog();
+    else if (g_dialog == DLG_ABOUT) drawAboutDialog();
     setLayer(0);
   }
   if (g_menu) {
@@ -2889,6 +3108,8 @@ static void renderThread() {
   while (!g_quit) {
     if (g_devicesChanged.exchange(false)) lastDevScan = nowSec() + 1.2;  // debounce plug-in storms
     if (lastDevScan > 0 && nowSec() >= lastDevScan && !g_demo) { lastDevScan = 0; scanDevices(); }
+    // A new version is in place: restart, but never in the middle of an export.
+    if (g_restartDue && (!g_export || g_export->finished)) { g_restartDue = false; PostMessageW(g_hwnd, WM_APP_RESTART, 0, 0); }
     if (IsIconic(g_hwnd)) { WaitForSingleObject(g_wakeEvent, 200); continue; }
     frame();
     if (!animating()) WaitForSingleObject(g_wakeEvent, 250);
@@ -3034,6 +3255,13 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       }
       return 0;
     }
+    case WM_APP_RESTART:
+      // A new version is in place. This run closes, and once its settings are saved wWinMain
+      // starts the new one, which may come to the front as this one was.
+      g_restart = true;
+      AllowSetForegroundWindow(ASFW_ANY);
+      PostMessageW(hwnd, WM_CLOSE, 0, 0);
+      return 0;
     case WM_CLOSE:
       S.place.length = sizeof S.place;
       if (GetWindowPlacement(hwnd, &S.place)) S.havePlace = true;
@@ -3057,6 +3285,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
       if (a == L"--shot") g_shot.path = argv[i + 1];
       else if (a == L"--view") g_shot.view = utf8(argv[i + 1]);
       else if (a == L"--size") swscanf_s(argv[i + 1], L"%dx%d", &g_shot.w, &g_shot.h);
+      else if (a == L"--selftest-update") {
+        // Ask for the latest release once, as the daily check does, and write what came back.
+        std::wstring out = update::selftest();
+        std::string u8 = utf8(out);
+        bool ok = writeFileAtomic(argv[i + 1], u8);
+        LocalFree(argv);
+        return ok ? 0 : 1;
+      }
     }
     if (argv && argc > 1 && dirExists(argv[1])) {
       wchar_t full[MAX_PATH * 4];
@@ -3069,6 +3305,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
   g_demo = wcsstr(GetCommandLineW(), L"--demo") != nullptr || GetEnvironmentVariableW(L"HEIRLOOM_DEMO", nullptr, 0) != 0;
   CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
   loadSettings();
+  // Once a new version is in place, the window is asked to close (and the new one is started below).
+  update::init(appDir() + L"\\update.ini", !g_shot.path.empty(), g_demo, [] { g_restartDue = true; wake(); });
+  g_updatedFrom = utf8(update::updatedFrom());
   g_wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
   g_libraryWake = [] { wake(); };
   extern void (*g_videoWake)();
@@ -3123,6 +3362,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
   wake();
   render.join();
   saveSettings();
+  // A new version was put in place: start it, now that it will find this run's settings.
+  if (g_restart && !update::restart())
+    MessageBoxW(nullptr, L"The new version of Heirloom is installed, but it did not start. Please start Heirloom again.", L"Heirloom",
+                MB_ICONWARNING);
+  update::shutdown();
   CoUninitialize();
   return 0;
 }
