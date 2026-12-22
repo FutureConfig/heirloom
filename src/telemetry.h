@@ -3,11 +3,11 @@
 // Two tiers. The install count is on by default: one event when Heirloom
 // starts and one a day while it runs, carrying the version, the Windows
 // version and a random install id. Detailed usage is asked for once and off
-// until agreed to: which features get used, what kinds of source are opened,
-// roughly how big the library is, the settings chosen. Nothing in either tier
+// until agreed to: what people do and how it turns out (see usage.h), the
+// settings chosen. Nothing in either tier
 // comes out of a photo or a library: no picture, file, album, person, place,
-// date, search or device name. Every value is from a fixed list in the code or
-// a count, never anything typed or read from a phone, a Mac or a folder.
+// date, search or device name. Every value is from a fixed list in the code,
+// a count, a range or a device model or version, never anything typed or read from a phone, a Mac or a folder.
 #pragma once
 
 #include <string>
@@ -25,7 +25,8 @@ struct Props {
 // Features counted at most once per session (detailed tier only).
 enum class Use {
     IphoneLibrary, DeviceFiles, MacLibrary, Folder, Memories, Trips, People, Places, Collection, Person, Search, Viewer, Playback, Metadata,
-    Export, MacAdded, About, Count
+    Export, MacAdded, About,
+    LivePhoto, Zoom, OpenElsewhere, ShowOnMap, SelectAll, SourceRemoved, FolderAdded, AddMac, Count
 };
 
 // automatedRun: a test run (--shot). Those send
@@ -33,6 +34,8 @@ enum class Use {
 // HEIRLOOM_TELEMETRY_DEBUG marks what they send as coming from a test build.
 void init(const std::wstring& dataDir, const char* appVersion, bool automatedRun);
 void shutdown(const Props& sessionEnd);   // waits a few seconds for what is queued to go out
+
+void closingCleanly();   // Windows is ending the session: the next start should not take this for a crash
 
 bool available();    // false when heirloom.params gives no Aptabase key: nothing is ever sent
 bool basic();        // the install count is on

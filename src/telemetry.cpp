@@ -28,12 +28,14 @@ namespace {
 
 constexpr char kSdk[] = "heirloom-telemetry@1.0";
 constexpr int kDailyCap = 150;       // events per install per day
+constexpr int kBasicReserve = 10;    // of which the install count can always have these
 constexpr size_t kMaxBatch = 25;     // Aptabase accepts at most 25 events a request
 constexpr size_t kMaxLogLines = 400;
 constexpr uint64_t kMinute = 60'000, kHour = 60 * kMinute, kDay = 24 * kHour;
 
 const char* const kUseName[] = {"iphone_library", "device_files", "mac_library", "folder", "memories", "trips", "people", "places",
-                                "collection", "person", "search", "viewer", "playback", "metadata", "export", "mac_added", "about"};
+                                "collection", "person", "search", "viewer", "playback", "metadata", "export", "mac_added", "about",
+                                "live_photo", "zoom", "open_in_other_app", "show_on_map", "select_all", "source_removed", "folder_added", "add_mac"};
 static_assert(sizeof(kUseName) / sizeof(kUseName[0]) == static_cast<size_t>(Use::Count));
 
 struct Event {
@@ -51,6 +53,7 @@ struct State {
     uint64_t startedAt = 0;
 
     // Kept in telemetry.ini.
+    std::string lastExit;       // how the run before this one ended: "first_run", "normal", "unexpected"
     std::string installId, lastVersion, lastActiveDay, lastSummaryDay, capDay;
     uint64_t installDate = 0;   // seconds since 1970
     int launches = 0, sentToday = 0;
@@ -183,7 +186,7 @@ void enqueue(const char* name, const std::string& props, bool basicTier) {
     std::lock_guard<std::mutex> lk(S.mu);
     const std::string day = today();
     if (S.capDay != day) { S.capDay = day; S.sentToday = 0; }
-    if (S.sentToday >= kDailyCap) return;
+    if (S.sentToday >= (basicTier ? kDailyCap : kDailyCap - kBasicReserve)) return;
     S.sentToday++;
     S.capDirty = true;   // written by the worker: this may be the render thread
     S.queue.push_back({S.nextId++, now, name, sessionFor(now), props, basicTier});
@@ -363,6 +366,7 @@ void sendStarted(const char* kind, bool firstRun, const Props& extras) {
     }
     if (detailed()) {
         environment(p);
+        p.s("last_exit", S.lastExit);
         if (!extras.json.empty()) p.json += "," + extras.json;
     }
     enqueue("app_started", p.json, basic());
@@ -479,14 +483,29 @@ void init(const std::wstring& dataDir, const char* appVersion, bool automatedRun
     g_basic = iniGet(L"basic", "1") != "0";
     g_detailed = std::clamp(atoi(iniGet(L"detailed", "-1").c_str()), -1, 1);
 
+    // A run notes its process id until it ends properly, so the next can tell whether it crashed.
+    const DWORD before = strtoul(iniGet(L"running", "0").c_str(), nullptr, 10);
+    S.lastExit = S.launches == 0 ? "first_run" : "normal";
+    if (before) {
+        HANDLE other = OpenProcess(SYNCHRONIZE, FALSE, before);   // still there: a second window, not a crash
+        if (!other || WaitForSingleObject(other, 0) == WAIT_OBJECT_0) S.lastExit = "unexpected";
+        if (other) CloseHandle(other);
+    }
+    iniPut(L"running", std::to_string(GetCurrentProcessId()));
+
     S.startedAt = unixMs();
     S.started = true;
     g_available = true;
     S.worker = std::thread(worker);
 }
 
+void closingCleanly() {
+    if (S.started && iniGet(L"running", "0") == std::to_string(GetCurrentProcessId())) iniPut(L"running", "0");
+}
+
 void shutdown(const Props& sessionEnd) {
     if (!S.started) return;
+    closingCleanly();
     S.started = false;
     if (detailed()) {
         Props p;

@@ -45,7 +45,7 @@ if not exist src\app.cpp exit /b 0
 
 echo == app
 rc /nologo /fo build\obj\app.res src\app.rc || exit /b 1
-cl %CFLAGS% src\app.cpp src\ui.cpp src\video.cpp src\update.cpp src\telemetry.cpp %CORE% build\obj\app.res /Fe:%OUT% ^
+cl %CFLAGS% src\app.cpp src\ui.cpp src\video.cpp src\update.cpp src\telemetry.cpp src\usage.cpp %CORE% build\obj\app.res /Fe:%OUT% ^
   /link /SUBSYSTEM:WINDOWS /MANIFEST:NO %LIBS% d3d11.lib dxgi.lib d2d1.lib dwrite.lib dwmapi.lib dcomp.lib dxguid.lib ^
   mfplat.lib mf.lib mfuuid.lib || exit /b 1
 rem The checksum an update checks the download against; a release carries it beside heirloom.exe.

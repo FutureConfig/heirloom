@@ -5,6 +5,7 @@
 #include "demo.h"
 #include "telemetry.h"
 #include "update.h"
+#include "usage.h"
 #include "version.h"
 #include "exporter.h"
 #include "ios.h"
@@ -171,6 +172,8 @@ static std::string g_currentId;
 static std::unique_ptr<Library> g_lib;
 static bool g_opening = false;
 static std::string g_openError;
+static int g_openSeq = 0;       // which opening this is, for usage statistics
+static double g_openedAt = 0;   // and when it began
 static std::string g_openingName;
 
 static void rebuildSources() {
@@ -491,12 +494,15 @@ static double g_scrolledAt = 0;
 
 // Navigation within a Photos library.
 static float g_bScroll = 0, g_bScrollT = 0;
+static const char* filterLabel(int f);
+static usage::Page currentPage();
 static void showFilter(int f, const std::string& arg = {}) {
   g_filter = f;
   g_filterArg = arg;
   g_browse = g_browseBack = BR_NONE;
   g_viewDirty = true;
   g_scrollTarget = 0;
+  if (f != FL_ALL) usage::track("filter_used", filterLabel(f), 1, telemetry::Props().s("filter", filterLabel(f)));
 }
 static void showBrowse(int b) {
   if (g_browse != b) { g_bScroll = g_bScrollT = 0; g_search.set(""); }
@@ -514,6 +520,13 @@ static void openCollection(int c, bool person) {
   g_browse = BR_NONE;
   g_filter = person ? FL_PPERSON : FL_COLLECTION;
   g_coll = c;
+  usage::add(usage::Tally::Collections);
+  {
+    const char* kind = usage::pageName(currentPage());
+    if (person && g_lib && g_lib->photos && c >= 0 && c < static_cast<int>(g_lib->photos->people.size()) && g_lib->photos->people[c].kind)
+      kind = "pet";
+    usage::track("collection_opened", kind, 1, telemetry::Props().s("kind", kind));
+  }
   rebuildMembership();
   g_viewDirty = true;
   g_scrollTarget = 0;
@@ -526,6 +539,51 @@ static void goBack() {
     g_viewDirty = true;
   }
 }
+
+// ---- what is being done, for detailed usage statistics (usage.h) -------------------------------------
+/** The page behind the viewer and the dialogs. */
+static usage::Page currentPage() {
+  using P = usage::Page;
+  switch (g_browse) {
+    case BR_MEMORIES: return P::Memories;
+    case BR_TRIPS: return P::Trips;
+    case BR_PEOPLE: return P::People;
+    case BR_PLACES: return P::Places;
+    default: break;
+  }
+  if (g_filter == FL_PPERSON || g_filter == FL_PERSON) return P::Person;
+  if (g_filter == FL_ALBUM) return P::Album;
+  if (g_filter == FL_COLLECTION && g_lib && g_lib->photos && g_coll >= 0 && g_coll < static_cast<int>(g_lib->photos->collections.size())) {
+    switch (g_lib->photos->collections[g_coll].kind) {
+      case PhotoCollection::Memory: return P::Memory;
+      case PhotoCollection::Trip: return P::Trip;
+      case PhotoCollection::Place: return P::Place;
+      default: return P::Album;
+    }
+  }
+  return P::Library;
+}
+/** The filter in use, by our own name for it. Hidden and Recently deleted are not told apart from Duplicates. */
+static const char* filterLabel(int f) {
+  static const char* names[] = {"all", "favourites", "places", "photos", "videos", "live_photos", "portrait", "selfies", "panoramas",
+                                "slo_mo", "time_lapse", "screenshots", "screen_recordings", "spatial", "bursts", "raw", "edited",
+                                "utilities", "utilities", "utilities", "album", "person", "collection", "person"};
+  static_assert(std::size(names) == FL_COUNT);
+  return names[std::clamp(f, 0, FL_COUNT - 1)];
+}
+static const char* sourceLabel() {
+  if (g_currentId.rfind("demo", 0) == 0 || g_demo) return "demo";
+  if (g_currentId.rfind("ios:", 0) == 0) return "iphone";
+  if (g_currentId.rfind("pnp:", 0) == 0) return "device_files";
+  if (g_currentId.rfind("dir:", 0) == 0) return "folder";
+  return "mac";
+}
+static void viewChanged(const char* what, const char* to) {
+  usage::track("view_changed", std::string(what) + to, 1, telemetry::Props().s("what", what).s("to", to));
+}
+static const char* const kSortLabel[] = {"newest", "oldest", "name", "largest"};
+static const char* const kGroupLabel[] = {"month", "day", "year", "folder", "none", "moment"};
+static const char* const kSizeLabel[] = {"small", "medium", "large", "extra_large"};
 
 constexpr float kGap = 3, kPad = 18, kHeaderH = 50;
 
@@ -659,6 +717,8 @@ static double g_toastAt = -100;
 static std::shared_ptr<ExportState> g_export;
 static std::wstring g_exportDest;
 static std::vector<Item*> g_exportItems;
+static double g_exportAt = 0;              // when it began
+static telemetry::Props g_exportWhat;      // what was asked for, in labels and ranges
 
 static void toast(const std::string& s) {
   g_toast = s;
@@ -699,6 +759,8 @@ static void openSource(const SourceEntry& e) {
   g_cropWanted.clear();
   g_openError.clear();
   g_currentId = e.id;
+  g_openSeq++;
+  g_openedAt = nowSec();
   g_openingName = e.name;
   S.lastSource = e.id;
   g_opening = true;
@@ -759,6 +821,7 @@ static void openSource(const SourceEntry& e) {
 }
 
 static void addRecentFolder(const std::wstring& f) {
+  telemetry::used(telemetry::Use::FolderAdded);
   auto it = std::find_if(S.recent.begin(), S.recent.end(), [&](const std::wstring& x) { return _wcsicmp(x.c_str(), f.c_str()) == 0; });
   if (it != S.recent.end()) S.recent.erase(it);
   S.recent.insert(S.recent.begin(), f);
@@ -774,7 +837,11 @@ static void scanDevices() {
       // Its name, for the sidebar (a quick lockdown question; pairing not needed for this).
       IosSession s;
       std::string err;
-      if (s.open(p, err)) p.name = s.device().name;
+      if (s.open(p, err)) {
+        p.name = s.device().name;
+        p.productType = s.device().productType;
+        p.iosVersion = s.device().iosVersion;
+      }
     }
     auto all = listDevices();
     std::vector<DeviceInfo> keep;
@@ -829,6 +896,7 @@ static void viewerShow(int index) {
   V.item = g_view[index];
   V.zoom = V.zoomTarget = 1;
   V.panX = V.panY = 0;
+  if (prev != index) usage::add(V.item->isVideo() ? usage::Tally::Videos : usage::Tally::Photos);
   if (prev >= 0 && prev != index) V.slide = index > prev ? 1.f : -1.f;
   V.player.close();
   V.playerFor = nullptr;
@@ -899,8 +967,43 @@ static void openExport(std::vector<Item*> items) {
   }
   g_dialog = DLG_EXPORT;
 }
+/** What is being exported and from where, in labels and ranges. */
+static telemetry::Props exportProps() {
+  int64_t bytes = 0, videos = 0;
+  for (Item* i : g_exportItems) { bytes += i->f.size; videos += i->isVideo(); }
+  telemetry::Props p;
+  p.s("source", sourceLabel())
+      .s("from", V.open ? "viewer" : usage::pageName(currentPage()))
+      .s("filter", filterLabel(g_filter))
+      .b("searched", !g_search.w.empty())
+      .s("chosen", g_exportItems.size() == 1 ? "one" : g_exportItems.size() == g_view.size() ? "everything_shown" : "selection")
+      .s("items", usage::countRange(static_cast<int64_t>(g_exportItems.size())))
+      .s("videos", usage::countRange(videos))
+      .s("size", usage::bytesRange(bytes));
+  return p;
+}
+/** How an export ended. `closed`: Heirloom was closed while it ran. */
+static void exportEnded(ExportState& e, bool closed) {  // e.mu held
+  telemetry::Props p = g_exportWhat;
+  const int there = e.copied + e.skipped;
+  p.s("result", closed ? "closed" : e.cancel ? "cancelled" : !e.failed ? "done" : there ? "some_failed" : "failed")
+      .s("copied", usage::countRange(e.copied))
+      .s("already_there", usage::countRange(e.skipped))
+      .s("failed", usage::countRange(e.failed))
+      .n("minutes", static_cast<double>(static_cast<int64_t>((nowSec() - g_exportAt) / 6 + 0.5)) / 10);
+  usage::add(usage::Tally::FilesExported, e.copied);
+  usage::track("export_finished", {}, 15, p);
+}
 static void startExportNow() {
   telemetry::used(telemetry::Use::Export);
+  static const char* layouts[] = {"one_folder", "by_year", "by_month"};
+  g_exportAt = nowSec();
+  g_exportWhat = exportProps();
+  g_exportWhat.s("to", usage::drive(g_exportDest))
+      .s("names", S.naming ? "date_first" : "original")
+      .s("folders", layouts[std::clamp(S.layout, 0, 2)])
+      .b("companions", S.companions);
+  usage::add(usage::Tally::Exports);
   ExportOptions o;
   o.dest = g_exportDest;
   o.naming = S.naming;
@@ -992,6 +1095,7 @@ static void drawSidebar() {
     y += 36;
   }
   if (navRow({x, y, w, 34}, ic::add, "Add a Mac\xE2\x80\xA6", "", false, false, 2)) {
+    telemetry::used(telemetry::Use::AddMac);
     g_dialog = DLG_ADD_MAC;
     { int keep = g_add.gen; g_add = AddMacState{}; g_add.gen = keep + 1; }
     g_add.user.set(lower(utf8([] { wchar_t u[128] = L""; DWORD n = 128; GetUserNameW(u, &n); return std::wstring(u); }())));
@@ -1133,7 +1237,7 @@ static void drawHeader(float x0, float w) {
   if (browsing) {
     R seg{right - 4 * 34, 17, 4 * 34, 30};
     int s2 = segmented(seg, {"S", "M", "L", "XL"}, S.size);
-    if (s2 >= 0 && s2 != S.size) { S.size = s2; saveSettings(); }
+    if (s2 >= 0 && s2 != S.size) { S.size = s2; saveSettings(); viewChanged("size", kSizeLabel[S.size]); }
     right = seg.x - 10;
     float searchW = std::clamp(right - x0 - 260, 140.f, 300.f);
     R sr{right - searchW, 16, searchW, 32};
@@ -1148,7 +1252,7 @@ static void drawHeader(float x0, float w) {
   // sizes
   R seg{right - 4 * 34, 17, 4 * 34, 30};
   int s = segmented(seg, {"S", "M", "L", "XL"}, S.size);
-  if (s >= 0 && s != S.size) { S.size = s; saveSettings(); }
+  if (s >= 0 && s != S.size) { S.size = s; saveSettings(); viewChanged("size", kSizeLabel[S.size]); }
   if (hover(seg)) tooltip("Thumbnail size (Ctrl + wheel)");
   right = seg.x - 10;
   // group
@@ -1431,7 +1535,8 @@ static void drawGrid() {
       text(g.cx(), cy + 72, F_BODY, col(pal::ink2), "Or open a folder, or add a Mac on your network.", 1);
       if (button({g.cx() - 160, cy + 110, 150, 36}, "Open folder\xE2\x80\xA6", B_PLAIN, ic::open)) request(RQ_PICK_FOLDER);
       if (button({g.cx() + 10, cy + 110, 150, 36}, "Add a Mac\xE2\x80\xA6", B_PLAIN, ic::pc)) {
-        g_dialog = DLG_ADD_MAC;
+        telemetry::used(telemetry::Use::AddMac);
+    g_dialog = DLG_ADD_MAC;
         { int keep = g_add.gen; g_add = AddMacState{}; g_add.gen = keep + 1; }
         g_add.discovering = true;
         g_add.user.set(lower(utf8([] { wchar_t u[128] = L""; DWORD n = 128; GetUserNameW(u, &n); return std::wstring(u); }())));
@@ -1486,7 +1591,7 @@ static void drawGrid() {
   if (over && in.wheel != 0) {
     if (in.ctrl) {
       int ns = std::clamp(S.size + (in.wheel > 0 ? 1 : -1), 0, 3);
-      if (ns != S.size) { S.size = ns; saveSettings(); }
+      if (ns != S.size) { S.size = ns; saveSettings(); viewChanged("size", kSizeLabel[S.size]); }
     } else {
       g_scrollTarget -= in.wheel * std::max(120.f, g_cellW * 0.9f);
       g_scrolledAt = now();
@@ -1904,7 +2009,10 @@ static void itemDetails(Item* it, float x, float& y, float w, bool withPreview) 
     bool hv = hover(link);
     text(link.x, link.y, F_SMALL, hv ? col(0x7FDCF2) : col(pal::signal), "Show on map");
     if (hv) cursor(IDC_HAND);
-    if (clicked(link)) request(RQ_SHELL_OPEN, wide(mapUrl(*m)));
+    if (clicked(link)) {
+      telemetry::used(telemetry::Use::ShowOnMap);
+      request(RQ_SHELL_OPEN, wide(mapUrl(*m)));
+    }
     y += 30;
   }
   bool fromPhotos = assetOf(it) != nullptr;
@@ -2041,7 +2149,10 @@ static void drawStatus(const R& r) {
       right -= textW(F_SMALL, plural(n, "selected", "selected") + "  \xC2\xB7  " + bytesText(bytes)) + 10;
     } else if (!g_view.empty()) {
       R sa{right - 90, cy - 14, 90, 28};
-      if (button(sa, "Select all", B_GHOST)) for (Item* i : g_view) i->selected = true;
+      if (button(sa, "Select all", B_GHOST)) {
+        for (Item* i : g_view) i->selected = true;
+        telemetry::used(telemetry::Use::SelectAll);
+      }
       right = sa.x - 8;
     }
     if (g_lib->source->kind != Source::Kind::Folder || true) {
@@ -2149,6 +2260,7 @@ static void drawViewer() {
   }
   static bool panning = false;
   static float panSX, panSY, panPX, panPY;
+  if (V.zoomTarget > 1.01f) telemetry::used(telemetry::Use::Zoom);
   if (V.zoomTarget > 1.01f && dragging(stage)) {
     if (!panning) { panning = true; panSX = in.downX; panSY = in.downY; panPX = V.panX; panPY = V.panY; }
     V.panX = panPX + (in.mx - panSX);
@@ -2239,6 +2351,7 @@ static void drawViewer() {
     rx = eb.x - 6;
     R ob{rx - 36, 14, 36, 36};
     if (iconButton(ob, ic::open, "Open in the default app", false, 15)) {
+      telemetry::used(telemetry::Use::OpenElsewhere);
       std::wstring lp = g_lib->source->localPath(it->f);
       if (!lp.empty()) request(RQ_SHELL_OPEN, lp);
       else { V.wantLocal = true; g_lib->wantLocal(it); toast("Copying to this PC to open it\xE2\x80\xA6"); }
@@ -2356,6 +2469,8 @@ static void drawViewer() {
       if (V.player.isOpen()) V.player.toggle();
     } else if (it->live) {
       Item* lv = it->live;
+      telemetry::used(telemetry::Use::LivePhoto);
+      if (!V.localFailed.count(lv)) usage::add(usage::Tally::LivePhotos);
       if (V.localPath.count(lv)) {
         V.player.open(V.localPath[lv], false, false);
         V.playerFor = lv;
@@ -2435,7 +2550,10 @@ static void drawExportDialog() {
   text(x + 28, y, F_SMALL, col(pal::ink3), "Files already there with the same name and size are skipped.");
   R go{c.r() - 28 - 130, c.b() - 24 - 36, 130, 36};
   R cancel{go.x - 10 - 100, go.y, 100, 36};
-  if (button(cancel, "Cancel", B_GHOST) || keyPressed(VK_ESCAPE)) g_dialog = DLG_NONE;
+  if (button(cancel, "Cancel", B_GHOST) || keyPressed(VK_ESCAPE)) {
+    g_dialog = DLG_NONE;
+    usage::track("export_not_started", {}, 5, exportProps());
+  }
   if (button(go, "Export", B_PRIMARY, ic::download) || keyPressed(VK_RETURN)) startExportNow();
   popOpacity();
 }
@@ -2449,6 +2567,13 @@ static void macConnect(const MacHost& h) {
     std::string detail, lib;
     MacCheck c = checkMac(h, detail, &lib);
     onUi([h, c, detail, gen] {
+      static const char* results[] = {"connected", "needs_password", "no_disk_access", "no_library", "unreachable", "no_ssh_client", "failed"};
+      usage::track("mac_connect", {}, 10,
+                   telemetry::Props()
+                       .s("result", results[static_cast<int>(c)])
+                       .s("reason", c == MacCheck::Ok || c == MacCheck::NeedsKey ? "none" : usage::failure(detail))
+                       .s("model", h.model.empty() ? "unknown" : usage::model(h.model))
+                       .s("macs_found", usage::countRange(static_cast<int64_t>(g_add.found.size()))));
       if (g_dialog != DLG_ADD_MAC || gen != g_add.gen) return;
       if (c == MacCheck::Ok) {
         MacHost keep = h;
@@ -2692,21 +2817,118 @@ static void drawAboutDialog() {
 // ---- usage statistics ------------------------------------------------------------------------
 /** What a detailed start-up event says about how Heirloom is set up: counts and choices only. */
 static telemetry::Props usageExtras() {
-  static const char* groups[] = {"month", "day", "year", "folder", "none", "moment"};
+  static const char* layouts[] = {"one_folder", "by_year", "by_month"};
   telemetry::Props p;
   p.b("demo", g_demo)
       .n("macs", static_cast<double>(S.macs.size()))
       .n("folders", static_cast<double>(S.recent.size()))
-      .n("thumbnail_size", S.size)
-      .s("grouping", groups[std::clamp(S.groupPhotos, 0, 5)])
+      .s("thumbnail_size", kSizeLabel[S.size])
+      .s("sort", kSortLabel[S.sort])
+      .s("grouping", kGroupLabel[S.groupPhotos])
+      .s("folder_grouping", kGroupLabel[S.group])
+      .s("export_names", S.naming ? "date_first" : "original")
+      .s("export_folders", layouts[std::clamp(S.layout, 0, 2)])
+      .b("export_companions", S.companions)
+      .b("maximised", IsZoomed(g_hwnd) != 0)
+      .b("remote_desktop", GetSystemMetrics(SM_REMOTESESSION) != 0)
       .b("details_pane", S.details)
       .b("update_check", update::automatic());
   return p;
 }
-/** How big the open library is, only roughly: an exact count could tell one person's from another's. */
-static const char* librarySize() {
-  size_t n = g_lib && !g_lib->listing ? g_lib->shown.size() : 0;
-  return n == 0 ? "none" : n < 1000 ? "under_1k" : n < 10000 ? "1k_10k" : n < 50000 ? "10k_50k" : n < 100000 ? "50k_100k" : "over_100k";
+/** How an opening turned out: the library, roughly, or why it could not be shown. */
+static void watchLibrary() {
+  static int seq = 0, outcome = 0;  // 0 not known yet, 1 shown, 2 failed
+  static double listedAt = 0;
+  if (seq != g_openSeq) { seq = g_openSeq; outcome = 0; listedAt = 0; }
+  if (g_opening || !seq) return;
+  const bool reading = g_lib && (g_lib->listing || !g_lib->listedOnce);
+  const double t = nowSec();
+  if (reading) {
+    if (listedAt && outcome) g_openedAt = t;  // read again: time this attempt, not the first
+    listedAt = 0;
+    return;
+  }
+  if (!listedAt) listedAt = t;
+  if (t - listedAt < 1 || !telemetry::detailed()) return;  // a moment for the files to be arranged
+  telemetry::Props p;
+  p.s("source", sourceLabel());
+  for (auto& d : g_iphones)
+    if ("ios:" + d.udid == g_currentId) p.s("phone", usage::model(d.productType)).n("ios", usage::majorVersion(d.iosVersion));
+  const std::string& err = g_lib ? g_lib->error : g_openError;
+  const double took = static_cast<double>(static_cast<int64_t>(listedAt - g_openedAt + 0.5));
+  if (!err.empty()) {
+    if (outcome == 2) return;
+    outcome = 2;
+    usage::add(usage::Tally::Failures);
+    usage::track("library_failed", {}, 10, p.s("reason", usage::failure(err)).n("seconds", took));
+  } else if (g_lib && outcome != 1) {
+    p.b("after_failure", outcome == 2);
+    outcome = 1;
+    int64_t videos = 0;
+    for (Item* i : g_lib->shown) videos += i->isVideo();
+    p.s("items", usage::countRange(static_cast<int64_t>(g_lib->shown.size()))).s("videos", usage::countRange(videos)).n("seconds", took);
+    p.b("photos_library", g_lib->photos != nullptr);
+    if (auto& m = g_lib->photos) {
+      auto n = [&](PhotoCollection::Kind k) { return usage::countRange(static_cast<int64_t>(m->of(k).size())); };
+      p.s("albums", n(PhotoCollection::Album))
+          .s("shared_albums", n(PhotoCollection::SharedAlbum))
+          .s("memories", n(PhotoCollection::Memory))
+          .s("trips", n(PhotoCollection::Trip))
+          .s("people", usage::countRange(static_cast<int64_t>(m->people.size())));
+    }
+    usage::add(usage::Tally::Libraries);
+    usage::track("library_opened", {}, 15, p);
+  }
+}
+/** A search counts once typing has stopped for a moment: how many words and roughly how many hits, never what for. */
+static void watchSearch(double t) {
+  static std::wstring last;
+  static double changedAt = 0;
+  static bool told = true;
+  if (g_search.w != last) { last = g_search.w; changedAt = t; told = last.empty(); }
+  if (told || t - changedAt < 2.5) return;
+  told = true;
+  int words = 0;
+  for (auto& w : split(trim(g_search.value()), ' ')) words += !w.empty();
+  if (!words) return;
+  telemetry::Props p;
+  p.s("where", usage::pageName(currentPage())).s("source", sourceLabel()).n("words", std::min(words, 6));
+  if (g_browse == BR_NONE) {
+    p.s("results", usage::countRange(static_cast<int64_t>(g_view.size())));
+    if (g_view.empty()) usage::add(usage::Tally::EmptySearches);
+  }
+  usage::add(usage::Tally::Searches);
+  usage::track("searched", {}, 15, p);
+}
+/** Time spent on each page, while Heirloom is in front and someone is there (or a video plays). */
+static void watchTime(double t) {
+  static double last = 0;
+  const double dt = std::min(t - last, 0.5);
+  last = t;
+  if (GetForegroundWindow() != g_hwnd) return;
+  LASTINPUTINFO li{sizeof li};
+  const bool there = GetLastInputInfo(&li) && GetTickCount() - li.dwTime < 60'000;
+  if (!there && !(V.open && V.player.isOpen() && !V.player.paused())) return;
+  using P = usage::Page;
+  usage::spent(g_dialog == DLG_EXPORT    ? P::Export
+               : g_dialog == DLG_ADD_MAC ? P::AddMac
+               : g_dialog || !g_lib      ? P::Other
+               : V.open                  ? P::Viewer
+                                         : currentPage(),
+               dt);
+}
+static void watchUse(double t) {
+  watchLibrary();
+  watchSearch(t);
+  watchTime(t);
+  if (V.open && V.playerFor && V.player.failed())
+    usage::track("item_failed", std::string("play") + usage::format(V.playerFor->ext), 1,
+                 telemetry::Props().s("what", "play").s("format", usage::format(V.playerFor->ext)).s("source", sourceLabel()));
+}
+/** The switch for detailed usage: totals start from the moment it is agreed to. */
+static void shareUsage(bool on, const char* where) {
+  if (on != telemetry::detailed()) usage::reset();
+  telemetry::setDetailed(on, where, on ? usageExtras() : telemetry::Props{});
 }
 /** The start-up event, then a check every minute for the daily ping and summary; also while minimised. */
 static void usageTick() {
@@ -2722,9 +2944,14 @@ static void usageTick() {
     telemetry::launched(g_demo ? "demo" : "normal", usageExtras());
     return;
   }
+  watchUse(t);
   if (t < next) return;
   next = t + 60;
-  telemetry::tick(telemetry::Props().b("demo", g_demo).n("macs", static_cast<double>(S.macs.size())).s("library_size", librarySize()));
+  telemetry::tick(telemetry::Props()
+                      .b("demo", g_demo)
+                      .n("macs", static_cast<double>(S.macs.size()))
+                      .s("source", g_lib ? sourceLabel() : "none")
+                      .s("library_size", usage::countRange(g_lib ? static_cast<int64_t>(g_lib->shown.size()) : 0)));
 }
 
 /** Asked once, along the bottom of the window. */
@@ -2740,18 +2967,18 @@ static void usageBar(const R& bar) {
     return button(r, label, style);
   };
   if (btn("What's collected", B_GHOST)) g_dialog = DLG_USAGE;
-  if (btn("No thanks")) telemetry::setDetailed(false, "banner", {});
-  if (btn("Share usage", B_PRIMARY)) telemetry::setDetailed(true, "banner", usageExtras());
+  if (btn("No thanks")) shareUsage(false, "banner");
+  if (btn("Share usage", B_PRIMARY)) shareUsage(true, "banner");
   float tw = right - 8 - (bar.x + 18);
   text(bar.x + 18, bar.y + 12, F_BOLD, col(pal::ink), fit(F_BOLD, "Share detailed usage to help improve Heirloom?", tw));
-  text(bar.x + 18, bar.y + 34, F_SMALL, col(pal::ink2), fit(F_SMALL, "Installs are already counted. This adds features used, never your photos.", tw));
+  text(bar.x + 18, bar.y + 34, F_SMALL, col(pal::ink2), fit(F_SMALL, "Installs are already counted. This adds what you do, never your photos.", tw));
 }
 
 /** What Heirloom reports about its own use, and the switches for it. */
 static void drawUsageDialog() {
   const bool can = telemetry::available();
   float a;
-  R c = dialogCard(600, can ? 500.f : 200.f, a);
+  R c = dialogCard(600, can ? 510.f : 200.f, a);
   pushOpacity(a);
   float x = c.x + 28, y = c.y + 24, w = c.w - 56;
   text(x, y, F_TITLE, col(pal::ink), "Usage statistics");
@@ -2775,12 +3002,13 @@ static void drawUsageDialog() {
          "your language setting and a random id made on this PC.",
          pal::ink2);
     y += 18;
-    if (int v = toggle("Share detailed usage", telemetry::detailed()); v >= 0) telemetry::setDetailed(v == 1, "settings", usageExtras());
-    note("Off unless you turn it on. Adds which features get used, whether you open an iPhone, a Mac or a folder, roughly how big the "
-         "library is, your view settings, and this PC's processor count, memory and screen size.",
+    if (int v = toggle("Share detailed usage", telemetry::detailed()); v >= 0) shareUsage(v == 1, "settings");
+    note("Off unless you turn it on. Adds what you do and how it turns out: features and time on each page, the kind and rough size of "
+         "the libraries you open, exports, how many words you search for, what goes wrong, your phone or Mac's model, your settings, "
+         "and this PC's processor count, memory and screen size.",
          pal::ink2);
     y += 18;
-    note("Never sent: your photos or anything in them, file or album names, people, places, dates, searches, or the names of your "
+    note("Never sent: your photos or anything in them, file or album names, people, places, dates, what you search for, or the names of your "
          "phone, Mac or PC.",
          pal::ink);
   }
@@ -2906,6 +3134,7 @@ static void drawAddMacDialog() {
         bool ok = installKey(h, pw, err);
         SecureZeroMemory(pw.data(), pw.size() * sizeof(wchar_t));
         onUi([h, ok, err, gen] {
+          usage::track("mac_sign_in", {}, 5, telemetry::Props().s("result", ok ? "ok" : usage::failure(err)));
           if (g_dialog != DLG_ADD_MAC || gen != g_add.gen) return;
           if (ok) macConnect(h);
           else { g_add.stage = 2; g_add.message = err; g_add.password.focused = true; }
@@ -2954,7 +3183,12 @@ static void handleEvents() {
   trimTextures();
   for (auto& f : ev.full) {
     V.fullWanted.erase(f.item);
-    if (f.failed || f.px.empty()) { V.fullFailed.insert(f.item); continue; }
+    if (f.failed || f.px.empty()) {
+      V.fullFailed.insert(f.item);
+      usage::track("item_failed", std::string("show") + usage::format(f.item->ext), 1,
+                   telemetry::Props().s("what", "show").s("format", usage::format(f.item->ext)).s("source", sourceLabel()));
+      continue;
+    }
     if (!V.open) continue;
     auto b = upload(f.px);
     if (!b) { V.fullFailed.insert(f.item); continue; }
@@ -2969,7 +3203,12 @@ static void handleEvents() {
     }
   }
   for (auto& l : ev.local) {
-    if (l.failed) { V.localFailed.insert(l.item); continue; }
+    if (l.failed) {
+      V.localFailed.insert(l.item);
+      usage::track("item_failed", std::string("copy") + usage::format(l.item->ext), 1,
+                   telemetry::Props().s("what", "copy").s("format", usage::format(l.item->ext)).s("source", sourceLabel()));
+      continue;
+    }
     V.localPath[l.item] = l.path;
     if (V.wantLocal && V.item == l.item && !l.item->isVideo()) {
       V.wantLocal = false;
@@ -3018,7 +3257,7 @@ static void gridKeys() {
 
 static void globalKeys() {
   for (wchar_t ch : in.chars) {
-    if (ch == 1 && !g_search.focused && g_lib) { for (Item* i : g_view) i->selected = true; }       // Ctrl+A
+    if (ch == 1 && !g_search.focused && g_lib) { for (Item* i : g_view) i->selected = true; telemetry::used(telemetry::Use::SelectAll); }       // Ctrl+A
     if (ch == 6) { g_search.focused = true; g_search.all = true; }                                      // Ctrl+F
     if (ch == 5 && g_lib && !g_view.empty()) { int n = selectedCount(); openExport(n ? selectedItems() : g_view); }  // Ctrl+E
     if (ch == 15) request(RQ_PICK_FOLDER);                                                              // Ctrl+O
@@ -3028,8 +3267,8 @@ static void globalKeys() {
   }
   if (keyPressed(VK_F5) && g_lib && !g_lib->listing) g_lib->refresh();
   if (!g_search.focused && in.ctrl) {
-    if (keyPressed(VK_OEM_PLUS) || keyPressed(VK_ADD)) { S.size = std::min(3, S.size + 1); saveSettings(); }
-    if (keyPressed(VK_OEM_MINUS) || keyPressed(VK_SUBTRACT)) { S.size = std::max(0, S.size - 1); saveSettings(); }
+    if (keyPressed(VK_OEM_PLUS) || keyPressed(VK_ADD)) { S.size = std::min(3, S.size + 1); saveSettings(); viewChanged("size", kSizeLabel[S.size]); }
+    if (keyPressed(VK_OEM_MINUS) || keyPressed(VK_SUBTRACT)) { S.size = std::max(0, S.size - 1); saveSettings(); viewChanged("size", kSizeLabel[S.size]); }
   }
   if (!g_search.focused && !in.ctrl && keyPressed('I')) { S.details = !S.details; saveSettings(); }
 }
@@ -3134,6 +3373,7 @@ static void frame() {
     if (g_export->failed) s += fmt(", %d failed", g_export->failed);
     if (g_export->cancel) s = "Export cancelled. " + s;
     toast(s + " \xE2\x80\x94 " + utf8(g_exportDest));
+    exportEnded(*g_export, false);
     g_export.reset();
   }
   if (g_lib) g_lib->setBackground(!V.open || !g_lib->source->remote());
@@ -3184,7 +3424,7 @@ static void frame() {
     int r = -1;
     if (g_menu == 1) {
       r = menu(g_menuAnchor, sorts, S.sort, 190);
-      if (r >= 0) { S.sort = r; g_viewDirty = true; saveSettings(); }
+      if (r >= 0) { S.sort = r; g_viewDirty = true; saveSettings(); viewChanged("sort", kSortLabel[r]); }
     } else if (g_menu == 2) {
       if (photosNow()) {
         // Photos libraries: moments first, as Photos shows them.
@@ -3193,15 +3433,16 @@ static void frame() {
         int cur = 0;
         for (int i = 0; i < 5; i++) if (modes[i] == S.groupPhotos) cur = i;
         r = menu(g_menuAnchor, pg, cur, 170);
-        if (r >= 0) { S.groupPhotos = modes[r]; g_viewDirty = true; saveSettings(); }
+        if (r >= 0) { S.groupPhotos = modes[r]; g_viewDirty = true; saveSettings(); viewChanged("group", kGroupLabel[S.groupPhotos]); }
       } else {
         r = menu(g_menuAnchor, groups, S.group, 170);
-        if (r >= 0) { S.group = r; g_viewDirty = true; saveSettings(); }
+        if (r >= 0) { S.group = r; g_viewDirty = true; saveSettings(); viewChanged("group", kGroupLabel[r]); }
       }
     } else if (g_menu == 3) {
       std::string id = g_add.message;
       r = menu(g_menuAnchor, {"Remove from the list"}, -1, 200);
       if (r == 0) {
+        telemetry::used(telemetry::Use::SourceRemoved);
         S.macs.erase(std::remove_if(S.macs.begin(), S.macs.end(), [&](const MacHost& m) { return m.id() == id; }), S.macs.end());
         S.recent.erase(std::remove_if(S.recent.begin(), S.recent.end(), [&](const std::wstring& f) { return "dir:" + lower(utf8(f)) == id; }),
                        S.recent.end());
@@ -3262,6 +3503,10 @@ static void renderThread() {
     if (IsIconic(g_hwnd)) { WaitForSingleObject(g_wakeEvent, 200); continue; }
     frame();
     if (!animating()) WaitForSingleObject(g_wakeEvent, 250);
+  }
+  if (g_export) {
+    std::lock_guard<std::mutex> lk(g_export->mu);
+    exportEnded(*g_export, !g_export->finished);
   }
   closeViewer();
   dropAllTextures();
@@ -3417,6 +3662,9 @@ static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       AllowSetForegroundWindow(ASFW_ANY);
       PostMessageW(hwnd, WM_CLOSE, 0, 0);
       return 0;
+    case WM_ENDSESSION:
+      if (wp) telemetry::closingCleanly();  // Windows is shutting down; the process is about to be ended
+      return 0;
     case WM_CLOSE:
       S.place.length = sizeof S.place;
       if (GetWindowPlacement(hwnd, &S.place)) S.havePlace = true;
@@ -3523,7 +3771,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     MessageBoxW(nullptr, L"The new version of Heirloom is installed, but it did not start. Please start Heirloom again.", L"Heirloom",
                 MB_ICONWARNING);
   update::shutdown();
-  telemetry::shutdown(telemetry::Props().b("demo", g_demo));
+  telemetry::Props session;
+  session.b("demo", g_demo).b("for_update", g_restart);
+  usage::summary(session);
+  telemetry::shutdown(session);
   CoUninitialize();
   return 0;
 }

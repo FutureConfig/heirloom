@@ -185,18 +185,24 @@ along the bottom of the window. Saying yes adds:
 
 | Event | What it says |
 | --- | --- |
-| `app_started` (more fields) | this PC's processor count, memory, screen size, monitor count and display scaling; the kind of folder the exe runs from (Downloads, Desktop, Program Files, not the path); how many Macs and folders are in the list; thumbnail size, grouping, whether the details pane is open and whether the update check is on |
-| `feature_used` | the first use in a session of: an iPhone's Photos library, a phone as files only, a Mac's library, a folder; Memories, Trips, People & Pets, Places, opening a collection or a person; search, the viewer, playing a video or Live Photo, the metadata list, export, adding a Mac, the About dialog |
-| `daily_summary` | once a day: hours running, how many Macs are in the list, and roughly how big the open library is (such as "10k to 50k") |
-| `session_ended` | how long Heirloom ran |
+| `app_started` (more fields) | this PC's processor count, memory, screen size, monitor count and display scaling; the kind of folder the exe runs from (Downloads, Desktop, Program Files, not the path); whether Heirloom is maximised or used over Remote Desktop; whether the last run ended normally; how many Macs and folders are in the list; thumbnail size, sorting, grouping, the export choices, whether the details pane is open and whether the update check is on |
+| `library_opened` | the kind of source (iPhone, a phone as files only, Mac, folder or the demo), an iPhone's model and iOS version (such as `iPhone18,1` and `26`), how long it took, and as ranges (such as "1k-10k") how many items, videos, albums, shared albums, memories, trips and people it holds |
+| `library_failed`, `item_failed` | that a source could not be opened, with a reason from a fixed list (such as `phone_locked`) and how long it took; that a photo or video could not be shown, played or copied, with its format (such as `HEIC`) |
+| `feature_used`, `filter_used`, `collection_opened`, `view_changed` | the first use in a session of each feature; of each filter (Hidden and Recently deleted are only called "utilities"); of each kind of collection (album, trip, memory, person, pet, place); and each new thumbnail size, sorting or grouping |
+| `searched` | that a search was made: on which page, how many words and roughly how many results, **not what was typed** |
+| `export_finished`, `export_not_started` | the kind of source and page it came from, whether it was one item, a selection or everything shown, ranges for the number and size of the files, the export choices, the kind of place it went (this PC, a USB drive, the network, a cloud folder; not the path), how it ended and how long it took |
+| `mac_connect`, `mac_sign_in` | how adding a Mac went: the result, a reason from a fixed list, the Mac's model and how many Macs were found |
+| `daily_summary` | once a day: hours running, how many Macs are in the list, the kind of source and roughly how big the open library is |
+| `session_ended` | how long Heirloom ran and was in use, the minutes on each page, and how many photos were viewed, videos and Live Photos played, collections opened, searches, exports, libraries opened and failures |
 | `telemetry_enabled`, `app_upgraded` | that detailed usage was switched on, and a change of version |
 | `update_failed` | that an update could not be installed: the versions it was from and to, the step and the reason, from a fixed list |
 
 **Never sent, in either kind:** your photos or anything in them; file, folder or
 album names; people, places or dates from a library; what you search for; the
-name or address of your phone, Mac or PC; user names; anything you type. Every
-value is a count or comes from a fixed list in the code
-([`src/telemetry.cpp`](src/telemetry.cpp) and the calls to it in `src/app.cpp`).
+name or address of your phone, Mac or PC; user names; passwords; anything you
+type. Every value is a count, a range, a device model or version, or comes from a
+fixed list in the code ([`src/usage.cpp`](src/usage.cpp),
+[`src/telemetry.cpp`](src/telemetry.cpp) and the calls to them in `src/app.cpp`).
 At most 150 events a day leave one install.
 
 Turning a switch off stops that kind at once and discards anything still waiting
@@ -254,6 +260,7 @@ number lives in `src/version.h`; `src/app.manifest` repeats it.
 | `src/exporter.*` | Byte-exact copy, naming, folders and file times |
 | `src/update.*` | The update check and self-update, the same as Farsight's |
 | `src/telemetry.*` | Anonymous usage statistics, the same module as Farsight's |
+| `src/usage.*` | Turns what happens in the app into the labels, counts and ranges that detailed usage sends |
 | `src/version.h`, `heirloom.params` | The version number; the Aptabase key, privacy link and where updates come from |
 | `src/demo.*` | The invented library behind `--demo` |
 | `tools/probe.cpp` | `crprobe`: lists devices and libraries and prints what the app would show |
