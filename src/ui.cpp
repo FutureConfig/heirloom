@@ -57,20 +57,37 @@ bool createTarget() {
 
 bool createFonts() {
   struct Spec { const wchar_t* family; float size; DWRITE_FONT_WEIGHT weight; };
+  const wchar_t* const text = L"Segoe UI";
   const Spec specs[F_COUNT] = {
-      {L"Segoe UI Variable Text", 12.f, DWRITE_FONT_WEIGHT_NORMAL},         // F_SMALL
-      {L"Segoe UI Variable Text", 13.5f, DWRITE_FONT_WEIGHT_NORMAL},        // F_BODY
-      {L"Segoe UI Variable Text", 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD},     // F_BOLD
-      {L"Segoe UI Variable Text", 12.5f, DWRITE_FONT_WEIGHT_NORMAL},        // F_SUB
-      {L"Segoe UI Variable Display", 16.f, DWRITE_FONT_WEIGHT_SEMI_BOLD},   // F_H2
-      {L"Segoe UI Variable Display", 24.f, DWRITE_FONT_WEIGHT_SEMI_BOLD},   // F_TITLE
-      {L"Segoe UI Variable Display", 30.f, DWRITE_FONT_WEIGHT_SEMI_LIGHT},  // F_HUGE
-      {L"Segoe UI Variable Text", 11.f, DWRITE_FONT_WEIGHT_SEMI_BOLD},      // F_CAPS
-      {L"Cascadia Mono", 12.f, DWRITE_FONT_WEIGHT_NORMAL},                  // F_MONO
+      {text, 12.f, DWRITE_FONT_WEIGHT_NORMAL},              // F_SMALL
+      {text, 13.5f, DWRITE_FONT_WEIGHT_NORMAL},             // F_BODY
+      {text, 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD},          // F_BOLD
+      {text, 12.5f, DWRITE_FONT_WEIGHT_NORMAL},             // F_SUB
+      {text, 16.f, DWRITE_FONT_WEIGHT_SEMI_BOLD},           // F_H2
+      {text, 24.f, DWRITE_FONT_WEIGHT_SEMI_BOLD},           // F_TITLE
+      {text, 30.f, DWRITE_FONT_WEIGHT_SEMI_LIGHT},          // F_HUGE
+      {text, 11.f, DWRITE_FONT_WEIGHT_SEMI_BOLD},           // F_CAPS
+      {L"Cascadia Mono", 12.f, DWRITE_FONT_WEIGHT_NORMAL},  // F_MONO
   };
+  // Windows 11 has one Segoe UI with different drawings for small and large letters: DirectWrite picks the one that
+  // suits each size. Before that there is the plain Segoe UI.
+  ComPtr<IDWriteFactory6> dw6;
+  ComPtr<IDWriteFontCollection2> families;
+  UINT32 at = 0;
+  BOOL variable = FALSE;
+  if (SUCCEEDED(G.dw.As(&dw6)) &&
+      SUCCEEDED(dw6->GetSystemFontCollection(FALSE, DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC, &families)))
+    families->FindFamilyName(L"Segoe UI Variable", &at, &variable);
   for (int i = 0; i < F_COUNT; i++) {
-    if (FAILED(G.dw->CreateTextFormat(specs[i].family, nullptr, specs[i].weight, DWRITE_FONT_STYLE_NORMAL,
-                                      DWRITE_FONT_STRETCH_NORMAL, specs[i].size, L"en-us", &g_fonts[i])))
+    const DWRITE_FONT_AXIS_VALUE weight{DWRITE_FONT_AXIS_TAG_WEIGHT, static_cast<float>(specs[i].weight)};
+    ComPtr<IDWriteTextFormat3> sized;
+    if (variable && specs[i].family == text &&
+        SUCCEEDED(dw6->CreateTextFormat(L"Segoe UI Variable", families.Get(), &weight, 1, specs[i].size, L"en-us",
+                                        &sized)) &&
+        SUCCEEDED(sized->SetAutomaticFontAxes(DWRITE_AUTOMATIC_FONT_AXES_OPTICAL_SIZE)))
+      sized.As(&g_fonts[i]);
+    if (!g_fonts[i] && FAILED(G.dw->CreateTextFormat(specs[i].family, nullptr, specs[i].weight, DWRITE_FONT_STYLE_NORMAL,
+                                                     DWRITE_FONT_STRETCH_NORMAL, specs[i].size, L"en-us", &g_fonts[i])))
       return false;
     g_fonts[i]->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
   }
@@ -142,6 +159,14 @@ bool createDevice() {
       return false;
     if (!createFonts()) return false;
   }
+  // Letters smoothed in both directions, and light ones on the dark page mixed close to how light really adds up:
+  // gamma 2.2 rather than Windows' usual 1.8, which leaves their edges a little dark.
+  ComPtr<IDWriteRenderingParams1> smooth;
+  ComPtr<IDWriteFactory1> dw1;
+  if (SUCCEEDED(G.dw.As(&dw1)) &&
+      SUCCEEDED(dw1->CreateCustomRenderingParams(2.2f, 0.5f, 1.f, 0.f, DWRITE_PIXEL_GEOMETRY_FLAT,
+                                                 DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, &smooth)))
+    G.dc->SetTextRenderingParams(smooth.Get());
   G.dc->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
   return createTarget();
 }
