@@ -6,7 +6,7 @@
 #include "util.h"
 
 #include <d2d1_3.h>
-#include <d3d11_1.h>
+#include <d3d11_4.h>
 #include <dwrite_3.h>
 #include <wrl/client.h>
 
@@ -47,7 +47,7 @@ struct Gfx {
   ComPtr<ID2D1Factory1> factory;
   ComPtr<ID2D1Device> dev;
   ComPtr<ID2D1DeviceContext> dc;
-  ComPtr<IDWriteFactory> dw;
+  ComPtr<IDWriteFactory3> dw;
   ComPtr<ID2D1SolidColorBrush> brush;
   float scale = 1;         // pixels per DIP
   float W = 0, H = 0;      // client size in DIPs

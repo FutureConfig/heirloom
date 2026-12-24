@@ -1,6 +1,6 @@
 @echo off
 rem Builds build\heirloom.exe: one portable exe, static CRT, nothing to install.
-rem Needs the MSVC C++ build tools (VS 2022 or later, or Build Tools) and a Windows SDK.
+rem Needs the MSVC C++ build tools, 14.52 or later (VS 2026 or its Build Tools), and the Windows SDK, 10.0.28000 or later.
 rem   build.cmd          the app
 rem   build.cmd probe    also the crprobe.exe diagnostic
 rem   build.cmd dev      the app as heirloom-dev.exe (leaves a running heirloom.exe alone)
@@ -17,7 +17,7 @@ pushd "%VSINST%"
 for /f "usebackq delims=" %%i in (`.\vswhere.exe -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2^>nul`) do set "VCVARS=%%i\VC\Auxiliary\Build\vcvars64.bat"
 popd
 :novswhere
-if not defined VCVARS set "VCVARS=%ProgramFiles(x86)%\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+if not defined VCVARS set "VCVARS=%ProgramFiles(x86)%\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
 if not exist "%VCVARS%" goto :notools
 call "%VCVARS%" >nul 2>&1 || exit /b 1
 goto :build
@@ -26,10 +26,19 @@ goto :build
 echo Could not find vcvars64.bat - install the MSVC C++ build tools.
 exit /b 1
 
+:oldtools
+echo This needs MSVC 14.52 and the Windows SDK 10.0.28000, or later. Found: %TOOLS%
+exit /b 1
+
 :build
+rem An older compiler only warns that it doesn't know /std:c++23, and then fails on the code.
+set "TOOLS=MSVC %VCToolsVersion%, Windows SDK %WindowsSDKVersion:\=%"
+if "%VCToolsVersion%" LSS "14.52" goto :oldtools
+if "%WindowsSDKVersion%" LSS "10.0.28000" goto :oldtools
+echo == %TOOLS%
 if not exist build mkdir build
 if not exist build\obj mkdir build\obj
-set CFLAGS=/nologo /std:c++20 /utf-8 /EHsc /O2 /MT /W3 /MP /DUNICODE /D_UNICODE /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /Fobuild\obj\ /Fdbuild\obj\
+set CFLAGS=/nologo /std:c++23 /utf-8 /EHsc /O2 /MT /W3 /MP /DUNICODE /D_UNICODE /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /Fobuild\obj\ /Fdbuild\obj\
 set CORE=src\util.cpp src\plist.cpp src\ios.cpp src\photos.cpp src\iphone.cpp src\demo.cpp src\meta.cpp src\image.cpp src\source.cpp src\library.cpp src\mac.cpp src\exporter.cpp
 set LIBS=ole32.lib oleaut32.lib uuid.lib propsys.lib PortableDeviceGuids.lib windowscodecs.lib shlwapi.lib shell32.lib ^
   bcrypt.lib ntdll.lib winhttp.lib version.lib winsqlite3.lib user32.lib gdi32.lib advapi32.lib dnsapi.lib ws2_32.lib comdlg32.lib
