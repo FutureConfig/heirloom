@@ -1,5 +1,7 @@
 #include "image.h"
 
+#include "newest.h"
+
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <shobjidl.h>
@@ -16,7 +18,10 @@ static IWICImagingFactory* wic() {
   // One factory per thread: WIC factories are free-threaded, but creating one is cheap
   // and this avoids any question of apartment.
   thread_local ComPtr<IWICImagingFactory> f;
-  if (!f) CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f));
+  if (!f)
+    newest<IWICImagingFactory3, IWICImagingFactory2>(f, [](REFIID id, void** p) {
+      return CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, id, p);
+    });
   return f.Get();
 }
 

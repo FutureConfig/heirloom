@@ -1,5 +1,7 @@
 #include "ui.h"
 
+#include "newest.h"
+
 #include <mutex>
 
 #include <d2d1_1helper.h>
@@ -31,9 +33,9 @@ namespace {
 HWND g_hwnd;
 ComPtr<IDXGISwapChain1> g_sc;
 ComPtr<ID2D1Bitmap1> g_target;
-ComPtr<IDCompositionDevice> g_dcomp;
+ComPtr<IDCompositionDesktopDevice> g_dcomp;
 ComPtr<IDCompositionTarget> g_dtarget;
-ComPtr<IDCompositionVisual> g_visual;
+ComPtr<IDCompositionVisual2> g_visual;
 std::atomic<uint32_t> g_pending{0};
 ComPtr<IDWriteTextFormat> g_fonts[F_COUNT];
 std::wstring g_iconFamily = L"Segoe Fluent Icons";
@@ -101,17 +103,25 @@ bool createFonts() {
 }
 
 bool createDevice() {
-  UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-  D3D_FEATURE_LEVEL fl;
-  HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, nullptr, 0, D3D11_SDK_VERSION,
-                                 &G.d3d, &fl, &G.d3dCtx);
-  if (FAILED(hr))
-    hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0,
-                           D3D11_SDK_VERSION, &G.d3d, &fl, &G.d3dCtx);
-  if (FAILED(hr)) return false;
+  // Without a list, Direct3D stops at feature level 11.0 whatever the graphics chip can do.
+  const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_11_1,
+                                      D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0,
+                                      D3D_FEATURE_LEVEL_9_3,  D3D_FEATURE_LEVEL_9_2,  D3D_FEATURE_LEVEL_9_1};
+  auto make = [&](D3D_DRIVER_TYPE type, UINT flags) {
+    HRESULT hr = D3D11CreateDevice(nullptr, type, nullptr, flags, levels, ARRAYSIZE(levels), D3D11_SDK_VERSION, &G.d3d,
+                                   nullptr, &G.d3dCtx);
+    if (hr == E_INVALIDARG)  // a Windows that doesn't know one of the levels turns down the whole list
+      hr = D3D11CreateDevice(nullptr, type, nullptr, flags, nullptr, 0, D3D11_SDK_VERSION, &G.d3d, nullptr, &G.d3dCtx);
+    return hr;
+  };
+  if (FAILED(make(D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT)) &&
+      FAILED(make(D3D_DRIVER_TYPE_WARP, D3D11_CREATE_DEVICE_BGRA_SUPPORT)))
+    return false;
   // Media Foundation decodes video on its own threads with this device.
-  ComPtr<ID3D10Multithread> mt;
-  if (SUCCEEDED(G.d3d.As(&mt))) mt->SetMultithreadProtected(TRUE);
+  ComPtr<ID3D11Multithread> mt;
+  ComPtr<ID3D10Multithread> older;
+  if (SUCCEEDED(G.d3dCtx.As(&mt))) mt->SetMultithreadProtected(TRUE);
+  else if (SUCCEEDED(G.d3d.As(&older))) older->SetMultithreadProtected(TRUE);
 
   ComPtr<IDXGIDevice1> dxgiDev;
   ComPtr<IDXGIAdapter> adapter;
@@ -138,34 +148,34 @@ bool createDevice() {
   d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
   d.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
   if (FAILED(factory->CreateSwapChainForComposition(G.d3d.Get(), &d, nullptr, &g_sc))) return false;
-  if (FAILED(DCompositionCreateDevice(dxgiDev.Get(), IID_PPV_ARGS(&g_dcomp))) ||
+  if (FAILED(DCompositionCreateDevice3(dxgiDev.Get(), IID_PPV_ARGS(&g_dcomp))) ||
       FAILED(g_dcomp->CreateTargetForHwnd(g_hwnd, TRUE, &g_dtarget)) || FAILED(g_dcomp->CreateVisual(&g_visual)) ||
       FAILED(g_visual->SetContent(g_sc.Get())) || FAILED(g_dtarget->SetRoot(g_visual.Get())) ||
       FAILED(g_dcomp->Commit()))
     return false;
 
   D2D1_FACTORY_OPTIONS opts{};
-  if (!G.factory &&
-      FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), &opts,
-                               reinterpret_cast<void**>(G.factory.GetAddressOf()))))
+  if (!G.factory && !newest<ID2D1Factory8, ID2D1Factory7>(G.factory, [&](REFIID id, void** p) {
+        return D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, id, &opts, p);
+      }))
     return false;
   if (FAILED(G.factory->CreateDevice(dxgiDev.Get(), &G.dev)) ||
       FAILED(G.dev->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &G.dc)))
     return false;
   if (FAILED(G.dc->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &G.brush))) return false;
   if (!G.dw) {
-    if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-                                   reinterpret_cast<IUnknown**>(G.dw.GetAddressOf()))))
+    if (!newest<IDWriteFactory8, IDWriteFactory7, IDWriteFactory6>(G.dw, [](REFIID id, void** p) {
+          return DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, id, reinterpret_cast<IUnknown**>(p));
+        }))
       return false;
     if (!createFonts()) return false;
   }
   // Letters smoothed in both directions, and light ones on the dark page mixed close to how light really adds up:
   // gamma 2.2 rather than Windows' usual 1.8, which leaves their edges a little dark.
-  ComPtr<IDWriteRenderingParams1> smooth;
-  ComPtr<IDWriteFactory1> dw1;
-  if (SUCCEEDED(G.dw.As(&dw1)) &&
-      SUCCEEDED(dw1->CreateCustomRenderingParams(2.2f, 0.5f, 1.f, 0.f, DWRITE_PIXEL_GEOMETRY_FLAT,
-                                                 DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, &smooth)))
+  ComPtr<IDWriteRenderingParams3> smooth;
+  if (SUCCEEDED(G.dw->CreateCustomRenderingParams(2.2f, 0.5f, 1.f, 0.f, DWRITE_PIXEL_GEOMETRY_FLAT,
+                                                  DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC, DWRITE_GRID_FIT_MODE_DEFAULT,
+                                                  &smooth)))
     G.dc->SetTextRenderingParams(smooth.Get());
   G.dc->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
   return createTarget();
