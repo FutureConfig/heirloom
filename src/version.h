@@ -8,8 +8,8 @@
 
 #define HEIRLOOM_VERSION_MAJOR 0
 #define HEIRLOOM_VERSION_MINOR 2
-#define HEIRLOOM_VERSION_PATCH 0
-#define HEIRLOOM_VERSION "0.2.0"
-#define HEIRLOOM_VERSION_FULL "0.2.0.0"   // the version resource's four-part form
+#define HEIRLOOM_VERSION_PATCH 1
+#define HEIRLOOM_VERSION "0.2.1"
+#define HEIRLOOM_VERSION_FULL "0.2.1.0"   // the version resource's four-part form
 
 #endif
